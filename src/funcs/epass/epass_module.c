@@ -77,6 +77,7 @@ const usb_func_ops_t epass_ops = {
     .name = "epass",
     .ffs_instance = "ffs.epass",
     .ffs_mount = "/dev/ffs-epass",
+    .product = "ePass APP Mode",
     .id_product = 0x0203,
     .needs_os_desc = true,
     .start = epass_start,

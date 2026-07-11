@@ -31,6 +31,7 @@ typedef struct usb_func_ops {
     const char *name;
     const char *ffs_instance;
     const char *ffs_mount;
+    const char *product;  /* USB product 字符串；NULL = 默认 "Electric Pass" */
     uint16_t id_product;
     bool needs_os_desc; /* 仅 epass：WinUSB 自动绑定要 MS OS 描述符 */
     int (*pre_start)(void);                 /* 可选，mount ffs 之前 */

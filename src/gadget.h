@@ -5,6 +5,7 @@
 typedef struct {
     const char *ffs_instance;
     const char *ffs_mount;
+    const char *product; /* NULL = 默认 "Electric Pass" */
     uint16_t id_product;
     bool os_desc;
 } gadget_func_cfg_t;

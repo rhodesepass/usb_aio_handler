@@ -159,6 +159,7 @@ const usb_func_ops_t mtp_ops = {
     .name = "mtp",
     .ffs_instance = "ffs.mtp",
     .ffs_mount = "/dev/ffs-mtp",
+    .product = "ePass MTP Mode",
     .id_product = 0x0200,
     .needs_os_desc = false,
     .pre_start = mtp_pre_start,

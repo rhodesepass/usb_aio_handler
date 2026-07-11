@@ -176,6 +176,7 @@ static int switch_to(usb_func_id_t id) {
     gadget_func_cfg_t cfg = {
         .ffs_instance = ops->ffs_instance,
         .ffs_mount = ops->ffs_mount,
+        .product = ops->product,
         .id_product = ops->id_product,
         .os_desc = ops->needs_os_desc,
     };

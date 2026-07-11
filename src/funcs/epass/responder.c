@@ -668,10 +668,11 @@ static bool exec_capture_trim(const char* cmdline, uint32_t timeout_ms, char** o
 }
 
 static bool handle_devinfo(responder_runtime_t* rt, const usb_responder_frame_t* in) {
-    usb_responder_kv_t kvs[9];
+    usb_responder_kv_t kvs[10];
     char* model = NULL;
     char* rootfs = NULL;
     char* app = NULL;
+    char* panel = NULL;
     char kernel_buf[128] = "";
     char sd_mounted_buf[2] = "0";
     char nand_total_buf[32] = "0";
@@ -687,13 +688,18 @@ static bool handle_devinfo(responder_runtime_t* rt, const usb_responder_frame_t*
     if (!read_text_file("/proc/device-tree/model", 4096, &model)) {
         model = strdup("");
     }
+    /* compatible 是 NUL 分隔的列表，按 C 字符串取即第一项（同 S00app pick_app） */
+    if (!read_text_file("/proc/device-tree/panel/compatible", 256, &panel)) {
+        panel = strdup("");
+    }
     if (uname(&un) == 0) {
         snprintf(kernel_buf, sizeof(kernel_buf), "%s", un.release);
     }
     if (!read_text_file("/etc/os-release", 8192, &rootfs)) {
         rootfs = strdup("");
     }
-    if (!exec_capture_trim("/root/epass_drm_app version", 3000, &app)) {
+    /* 版本号 360/720 一致，固定取 app_360——设备树 panel 节点将来可能变，不依赖它 */
+    if (!exec_capture_trim("/root/app_360 version", 3000, &app)) {
         app = strdup("");
     }
     if (usb_responder_storage_info_read(&storage)) {
@@ -722,12 +728,15 @@ static bool handle_devinfo(responder_runtime_t* rt, const usb_responder_frame_t*
     kvs[7].value = sd_total_buf;
     kvs[8].key = "sd_free_bytes";
     kvs[8].value = sd_free_buf;
+    kvs[9].key = "panel";
+    kvs[9].value = panel ? panel : (char*)"";
 
-    ok = send_kv_response(rt, USB_RESPONDER_MSG_DEVINFO, in->header.request_id, kvs, 9);
+    ok = send_kv_response(rt, USB_RESPONDER_MSG_DEVINFO, in->header.request_id, kvs, 10);
 
     free(model);
     free(rootfs);
     free(app);
+    free(panel);
     return ok;
 }
 
@@ -961,7 +970,7 @@ static bool handle_io_loop(responder_runtime_t* rt) {
 }
 
 bool usb_responder_run(const usb_responder_config_t* config) {
-    responder_runtime_t rt;
+    responder_runtime_t* rt;
     uint8_t* desc = NULL;
     size_t desc_size = 0;
     uint8_t* strings = NULL;
@@ -972,45 +981,52 @@ bool usb_responder_run(const usb_responder_config_t* config) {
     if (!config || !config->ffs_mount) {
         return false;
     }
-    memset(&rt, 0, sizeof(rt));
-    rt.cfg = *config;
-    rt.ep0_fd = -1;
-    rt.ep_in_fd = -1;
-    rt.ep_out_fd = -1;
-    if (rt.cfg.default_timeout_ms == 0) rt.cfg.default_timeout_ms = 8000;
-    if (rt.cfg.max_stdout == 0) rt.cfg.max_stdout = 64 * 1024;
-    if (rt.cfg.max_stderr == 0) rt.cfg.max_stderr = 64 * 1024;
-
-    if (!usb_responder_file_ops_init(&rt.files)) {
+    /* rt 内嵌 files.sessions[16]（每个 3×4KB 路径）≈ 197KB，远超模块线程的
+     * 64KB 栈——放栈上会直接踩穿守护页 SIGSEGV，必须上堆。 */
+    rt = calloc(1, sizeof(*rt));
+    if (!rt) {
         return false;
     }
-    if (!open_ep(&rt.ep0_fd, rt.cfg.ffs_mount, "ep0", O_RDWR)) {
+    rt->cfg = *config;
+    rt->ep0_fd = -1;
+    rt->ep_in_fd = -1;
+    rt->ep_out_fd = -1;
+    if (rt->cfg.default_timeout_ms == 0) rt->cfg.default_timeout_ms = 8000;
+    if (rt->cfg.max_stdout == 0) rt->cfg.max_stdout = 64 * 1024;
+    if (rt->cfg.max_stderr == 0) rt->cfg.max_stderr = 64 * 1024;
+
+    if (!usb_responder_file_ops_init(&rt->files)) {
+        free(rt);
+        return false;
+    }
+    if (!open_ep(&rt->ep0_fd, rt->cfg.ffs_mount, "ep0", O_RDWR)) {
         goto out;
     }
     if (!usb_responder_build_descriptors_blob(&desc, &desc_size) ||
         !usb_responder_build_strings_blob(&strings, &strings_size)) {
         goto out;
     }
-    if (!usb_responder_write_full(rt.ep0_fd, desc, desc_size) ||
-        !usb_responder_write_full(rt.ep0_fd, strings, strings_size)) {
+    if (!usb_responder_write_full(rt->ep0_fd, desc, desc_size) ||
+        !usb_responder_write_full(rt->ep0_fd, strings, strings_size)) {
         goto out;
     }
 
     /* 描述符+strings 已写入，functionfs 就绪，通知外部可以 bind UDC 了。
      * 缺这一步：调用方在描述符写完前 bind UDC 会得到 -19(ENODEV)。 */
-    if (rt.cfg.on_ready) { rt.cfg.on_ready(rt.cfg.event_ctx); signaled = true; }
+    if (rt->cfg.on_ready) { rt->cfg.on_ready(rt->cfg.event_ctx); signaled = true; }
 
-    ok = handle_io_loop(&rt);
+    ok = handle_io_loop(rt);
 
 out:
-    if (!signaled && rt.cfg.on_ready) rt.cfg.on_ready(rt.cfg.event_ctx);
-    close_eps(&rt);
-    if (rt.ep0_fd >= 0) {
-        close(rt.ep0_fd);
+    if (!signaled && rt->cfg.on_ready) rt->cfg.on_ready(rt->cfg.event_ctx);
+    close_eps(rt);
+    if (rt->ep0_fd >= 0) {
+        close(rt->ep0_fd);
     }
-    usb_responder_file_ops_shutdown(&rt.files);
+    usb_responder_file_ops_shutdown(&rt->files);
     free(desc);
     free(strings);
-    free(rt.rx_buf);
+    free(rt->rx_buf);
+    free(rt);
     return ok;
 }

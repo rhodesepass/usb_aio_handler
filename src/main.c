@@ -12,7 +12,7 @@ static void on_signal(int sig) {
 }
 
 int main(int argc, char **argv) {
-    manager_cfg_t cfg = { .suspend_timeout_ms = 7000 };
+    manager_cfg_t cfg = { .suspend_timeout_ms = 2000 };
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-v") == 0) {

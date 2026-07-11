@@ -44,7 +44,10 @@
 #include "inotify.h"
 #include "logs_out.h"
 
-#define INOTIFY_RD_BUF_SIZE ( 32*1024 )
+/* 上游是 32KB，但 inotify_buffer 是 inotify_thread 的栈上数组，而该线程栈只有
+ * 32KB（AIO_STACK_DEFAULT）——单帧 33KB 直接踩穿，主机一粘贴文件（IN_CREATE）
+ * 就 SIGSEGV。4KB 足够：内核只要求 >= 单事件大小(~272B)，事件多了分次 read。 */
+#define INOTIFY_RD_BUF_SIZE ( 4*1024 )
 
 static int get_file_info(mtp_ctx * ctx, const struct inotify_event *event, fs_entry * entry, filefoundinfo * fileinfo, int deleted)
 {

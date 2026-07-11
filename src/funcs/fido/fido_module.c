@@ -97,6 +97,7 @@ const usb_func_ops_t fido_ops = {
     .name = "fido",
     .ffs_instance = "ffs.fido",
     .ffs_mount = "/dev/ffs-fido",
+    .product = "ePass FIDO Mode",
     .id_product = 0x0204,
     .needs_os_desc = false,
     .start = fido_start,

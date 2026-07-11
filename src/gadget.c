@@ -151,6 +151,7 @@ int gadget_prepare(const gadget_func_cfg_t *c) {
     wfile(GROOT "/idProduct", v);
     snprintf(v, sizeof(v), "0x%04X", s_bcd_device++);
     wfile(GROOT "/bcdDevice", v);
+    wfile(GROOT "/strings/0x409/product", c->product ? c->product : "Electric Pass");
 
     snprintf(p, sizeof(p), GROOT "/functions/%s", c->ffs_instance);
     mkdir_q(p);
