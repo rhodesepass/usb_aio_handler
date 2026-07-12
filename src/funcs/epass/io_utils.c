@@ -90,60 +90,6 @@ bool usb_responder_write_zlp(int fd) {
     }
 }
 
-bool usb_responder_read_file_all(const char* path, uint8_t** out_data, size_t* out_size) {
-    FILE* f = NULL;
-    uint8_t* data = NULL;
-    long file_size = 0;
-
-    if (!path || !out_data || !out_size) {
-        usb_responder_set_last_error("invalid arguments");
-        return false;
-    }
-
-    *out_data = NULL;
-    *out_size = 0;
-
-    f = fopen(path, "rb");
-    if (!f) {
-        set_errno_error("fopen");
-        return false;
-    }
-    if (fseek(f, 0, SEEK_END) != 0) {
-        set_errno_error("fseek");
-        fclose(f);
-        return false;
-    }
-    file_size = ftell(f);
-    if (file_size < 0) {
-        set_errno_error("ftell");
-        fclose(f);
-        return false;
-    }
-    if (fseek(f, 0, SEEK_SET) != 0) {
-        set_errno_error("fseek");
-        fclose(f);
-        return false;
-    }
-
-    data = (uint8_t*)malloc((size_t)file_size);
-    if (file_size > 0 && !data) {
-        usb_responder_set_last_error("oom");
-        fclose(f);
-        return false;
-    }
-
-    if (file_size > 0 && fread(data, 1, (size_t)file_size, f) != (size_t)file_size) {
-        set_errno_error("fread");
-        fclose(f);
-        free(data);
-        return false;
-    }
-    fclose(f);
-    *out_data = data;
-    *out_size = (size_t)file_size;
-    return true;
-}
-
 void usb_responder_free(void* ptr) {
     free(ptr);
 }

@@ -111,8 +111,9 @@ static void *mtp_thread(void *arg) {
 }
 
 static int mtp_pre_start(void) {
-    /* 复刻 usbctl mtp_start 的 conf 选择 */
-    const char *src = access("/tmp/sd_mounted", F_OK) == 0
+    /* 复刻 usbctl mtp_start 的 conf 选择：按 /sd 真实挂载状态选 conf，
+     * 不再看 /tmp/sd_mounted 标志文件 */
+    const char *src = aio_sd_mounted()
         ? "/etc/umtprd/umtprd_sd.conf" : "/etc/umtprd/umtprd_nosd.conf";
     char cmd[128];
     snprintf(cmd, sizeof(cmd), "cp %s /etc/umtprd/umtprd.conf", src);

@@ -58,8 +58,12 @@ bool usb_responder_file_append_upload_chunk(
 bool usb_responder_file_finish_upload(usb_responder_file_ops_t* ops, uint32_t transfer_id);
 bool usb_responder_file_abort_upload(usb_responder_file_ops_t* ops, uint32_t transfer_id);
 
-bool usb_responder_file_read(
-    const usb_responder_file_ops_t* ops, const char* relative_path, uint8_t** out_data, size_t* out_size);
+/* 打开待下发的文件并返回大小；内容由调用方分块流式读走，用完自行 fclose。 */
+bool usb_responder_file_open_read(
+    const usb_responder_file_ops_t* ops,
+    const char* relative_path,
+    FILE** out_fp,
+    uint64_t* out_size);
 bool usb_responder_file_list(
     const usb_responder_file_ops_t* ops, const char* relative_path, char** out_files, char** out_dirs);
 

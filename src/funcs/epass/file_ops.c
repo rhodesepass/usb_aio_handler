@@ -1,5 +1,6 @@
 #include "file_ops.h"
 
+#include "aio_util.h"
 #include "io_utils.h"
 
 #include <dirent.h>
@@ -155,54 +156,8 @@ static bool path_storage_matches_desire(usb_responder_storage_t actual, const ch
     return true;
 }
 
-static bool read_mountinfo_sd(char* source, size_t source_size) {
-    FILE* f = NULL;
-    char line[2048];
-    bool found = false;
-
-    if (!source || source_size == 0) {
-        return false;
-    }
-    source[0] = '\0';
-    f = fopen("/proc/self/mountinfo", "r");
-    if (!f) {
-        return false;
-    }
-    while (fgets(line, sizeof(line), f)) {
-        char mount_point[USB_RESPONDER_PATH_MAX_LEN];
-        char fs_type[128];
-        char mount_source[USB_RESPONDER_PATH_MAX_LEN];
-        char* sep = strstr(line, " - ");
-
-        mount_point[0] = '\0';
-        fs_type[0] = '\0';
-        mount_source[0] = '\0';
-        if (sscanf(line, "%*s %*s %*s %*s %4095s %*s", mount_point) != 1) {
-            continue;
-        }
-        if (!sep || strcmp(mount_point, "/sd") != 0) {
-            continue;
-        }
-        if (sscanf(sep + 3, "%127s %4095s", fs_type, mount_source) != 2) {
-            continue;
-        }
-        if (strstr(mount_source, "/dev/mmcblk") != NULL) {
-            snprintf(source, source_size, "%s", mount_source);
-            found = true;
-            break;
-        }
-    }
-    fclose(f);
-    return found;
-}
-
-static bool is_sd_mounted(void) {
-    char source[USB_RESPONDER_PATH_MAX_LEN];
-    return read_mountinfo_sd(source, sizeof(source));
-}
-
 static bool ensure_storage_writeable(usb_responder_storage_t storage) {
-    if (storage == USB_RESPONDER_STORAGE_SD && !is_sd_mounted()) {
+    if (storage == USB_RESPONDER_STORAGE_SD && !aio_sd_mounted()) {
         usb_responder_set_last_error("sd storage is not mounted on mmc");
         return false;
     }
@@ -271,7 +226,7 @@ bool usb_responder_storage_info_read(usb_responder_storage_info_t* out) {
     }
     memset(out, 0, sizeof(*out));
     storage_statvfs_or_zero("/", &out->nand_total_bytes, &out->nand_free_bytes);
-    out->sd_mounted = is_sd_mounted();
+    out->sd_mounted = aio_sd_mounted();
     if (out->sd_mounted) {
         storage_statvfs_or_zero("/sd", &out->sd_total_bytes, &out->sd_free_bytes);
     }
@@ -368,6 +323,11 @@ bool usb_responder_file_append_upload_chunk(
     }
     if (fwrite(data, 1, size, session->fp) != size) {
         set_file_error("fwrite", session->temp_path);
+        /* 写失败（多半 ENOSPC）后这个会话救不回来了；不清理的话槽会漏光，
+         * 16 个之后所有 BEGIN 都报 no free upload session。 */
+        fclose(session->fp);
+        unlink(session->temp_path);
+        memset(session, 0, sizeof(*session));
         return false;
     }
     session->bytes_written += size;
@@ -390,8 +350,16 @@ bool usb_responder_file_finish_upload(usb_responder_file_ops_t* ops, uint32_t tr
         return false;
     }
     if (session->fp) {
-        fclose(session->fp);
+        FILE* fp = session->fp;
         session->fp = NULL;
+        /* fclose 会 flush 末尾缓冲，ENOSPC 可能到这里才暴露；失败不能把残缺
+         * 的 .part rename 成正式文件。 */
+        if (fclose(fp) != 0) {
+            set_file_error("fclose", session->temp_path);
+            unlink(session->temp_path);
+            memset(session, 0, sizeof(*session));
+            return false;
+        }
     }
     if (rename(session->temp_path, session->final_path) != 0) {
         set_file_error("rename", session->final_path);
@@ -429,16 +397,41 @@ bool usb_responder_file_abort_upload(usb_responder_file_ops_t* ops, uint32_t tra
     return true;
 }
 
-bool usb_responder_file_read(
-    const usb_responder_file_ops_t* ops, const char* relative_path, uint8_t** out_data, size_t* out_size) {
+bool usb_responder_file_open_read(
+    const usb_responder_file_ops_t* ops,
+    const char* relative_path,
+    FILE** out_fp,
+    uint64_t* out_size) {
     char path[USB_RESPONDER_PATH_MAX_LEN];
-    if (!ops || !relative_path || !out_data || !out_size) {
+    struct stat st;
+    FILE* fp = NULL;
+
+    if (!ops || !relative_path || !out_fp || !out_size) {
         return false;
     }
+    *out_fp = NULL;
+    *out_size = 0;
     if (!build_path(relative_path, path, sizeof(path), NULL)) {
         return false;
     }
-    return usb_responder_read_file_all(path, out_data, out_size);
+    fp = fopen(path, "rb");
+    if (!fp) {
+        set_file_error("fopen", path);
+        return false;
+    }
+    if (fstat(fileno(fp), &st) != 0) {
+        set_file_error("fstat", path);
+        fclose(fp);
+        return false;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        usb_responder_set_last_error("not a regular file");
+        fclose(fp);
+        return false;
+    }
+    *out_fp = fp;
+    *out_size = (uint64_t)st.st_size;
+    return true;
 }
 
 static bool list_append_line(char** text, size_t* used, size_t* cap, const char* name) {

@@ -1,5 +1,6 @@
 #include "responder.h"
 
+#include "crc32.h"
 #include "file_ops.h"
 #include "functionfs_descriptors.h"
 #include "io_utils.h"
@@ -17,11 +18,21 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/utsname.h>
+#include <time.h>
 #include <unistd.h>
 
 #define USB_RESPONDER_MAX_PAYLOAD (8u * 1024u * 1024u)
 #define USB_RESPONDER_IO_CHUNK (16u * 1024u)
 #define USB_RESPONDER_RX_WAIT_LOG_MS 5000
+/* rx 缓冲里躺着半截帧、且这么久没等到后续字节：对端多半已中止重连（Chrome
+ * 刷新页面不会 reset 设备），残留字节会让新会话永远错位，丢掉重新对帧。
+ * 正常传输中单帧内部的间隔是毫秒级，不会误伤。 */
+#define USB_RESPONDER_RX_STALE_MS 5000
+/* 兜底：一帧从开始等到现在还没凑齐就整体作废。单靠读间隔不够——full-speed
+ * 下 64 倍数的半截帧没有短包收尾，会积在内核 read 请求里，跟重连后新请求的
+ * 字节合并成一次读返回，用户态看不到间隔。正常帧毫秒级就齐，10s 只有踩到
+ * 陈旧半帧才会触发。 */
+#define USB_RESPONDER_FRAME_STALE_MS 10000
 
 typedef struct responder_runtime {
     usb_responder_config_t cfg;
@@ -32,6 +43,7 @@ typedef struct responder_runtime {
     uint8_t* rx_buf;
     size_t rx_size;
     size_t rx_cap;
+    bool rx_resynced; /* rx_read_some 刚丢过 stale 缓冲，帧解析须从头再来 */
     bool ep_shutdown;
 } responder_runtime_t;
 
@@ -149,12 +161,16 @@ static bool rx_read_some(responder_runtime_t* rt) {
     uint8_t* tmp = NULL;
     size_t read_size = USB_RESPONDER_IO_CHUNK;
     ssize_t r = 0;
+    struct timespec wait_start;
 
     tmp = (uint8_t*)malloc(read_size);
     if (!tmp) {
         usb_responder_set_last_error("rx read buffer oom");
         return false;
     }
+    /* 注意这个内核的 f_fs 端点文件没有 .poll，下面的 poll 永远立即返回“可读”，
+     * 真正的等待都发生在阻塞 read() 里，所以等待时长要自己掐表。 */
+    clock_gettime(CLOCK_MONOTONIC, &wait_start);
     for (;;) {
         struct pollfd pfd;
         int pr = 0;
@@ -208,6 +224,19 @@ static bool rx_read_some(responder_runtime_t* rt) {
         free(tmp);
         return false;
     }
+    if (rt->rx_size > 0) {
+        struct timespec now;
+        long waited_ms;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        waited_ms = (now.tv_sec - wait_start.tv_sec) * 1000 +
+                    (now.tv_nsec - wait_start.tv_nsec) / 1000000;
+        if (waited_ms > USB_RESPONDER_RX_STALE_MS) {
+            fprintf(stderr, "rx: drop %zu stale bytes (mid-frame gap %ldms), resync\n",
+                    rt->rx_size, waited_ms);
+            rt->rx_size = 0;
+            rt->rx_resynced = true;
+        }
+    }
     if (!rx_reserve(rt, rt->rx_size + (size_t)r)) {
         free(tmp);
         return false;
@@ -218,15 +247,31 @@ static bool rx_read_some(responder_runtime_t* rt) {
     return true;
 }
 
+static long elapsed_ms(const struct timespec* since) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (now.tv_sec - since->tv_sec) * 1000 + (now.tv_nsec - since->tv_nsec) / 1000000;
+}
+
 static bool read_frame_buffered(responder_runtime_t* rt, usb_responder_frame_t* out_frame) {
     uint32_t payload_len = 0;
     size_t frame_size = 0;
     uint8_t* raw = NULL;
     bool ok = false;
+    struct timespec frame_start;
 
+restart:
+    rt->rx_resynced = false;
+    clock_gettime(CLOCK_MONOTONIC, &frame_start);
     while (rt->rx_size < USB_RESPONDER_HEADER_SIZE) {
         if (!rx_read_some(rt)) {
             return false;
+        }
+        if (rt->rx_size > 0 && rt->rx_size < USB_RESPONDER_HEADER_SIZE &&
+            elapsed_ms(&frame_start) > USB_RESPONDER_FRAME_STALE_MS) {
+            fprintf(stderr, "rx: drop %zu bytes of stale header, resync\n", rt->rx_size);
+            rt->rx_size = 0;
+            goto restart;
         }
     }
     if (read_le32(rt->rx_buf) != USB_RESPONDER_MAGIC || read_le16(rt->rx_buf + 4) != USB_RESPONDER_VERSION) {
@@ -249,6 +294,16 @@ static bool read_frame_buffered(responder_runtime_t* rt, usb_responder_frame_t* 
     while (rt->rx_size < frame_size) {
         if (!rx_read_some(rt)) {
             return false;
+        }
+        /* 半截帧被丢弃的话，缓存的 frame_size 已经作废，从新数据重新对帧 */
+        if (rt->rx_resynced) {
+            goto restart;
+        }
+        if (elapsed_ms(&frame_start) > USB_RESPONDER_FRAME_STALE_MS) {
+            fprintf(stderr, "rx: frame stuck at %zu/%zu bytes for >%dms, drop and resync\n",
+                    rt->rx_size, frame_size, USB_RESPONDER_FRAME_STALE_MS);
+            rt->rx_size = 0;
+            goto restart;
         }
     }
 
@@ -390,45 +445,153 @@ static bool handle_file_put_end(responder_runtime_t* rt, const usb_responder_fra
     return send_kv_response(rt, USB_RESPONDER_MSG_STATUS, in->header.request_id, &status, 1);
 }
 
+static bool parse_u64_dec(const char* s, uint64_t* out) {
+    char* end = NULL;
+    unsigned long long v = 0;
+    if (!s || *s == '\0') {
+        return false;
+    }
+    errno = 0;
+    v = strtoull(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0') {
+        return false;
+    }
+    *out = (uint64_t)v;
+    return true;
+}
+
 static bool handle_file_get(responder_runtime_t* rt, const usb_responder_frame_t* in) {
     usb_responder_kv_t kvs[USB_RESPONDER_MAX_KV] = {0};
     size_t kv_count = 0;
     const char* path = NULL;
-    usb_responder_frame_t out;
-    size_t payload_size = 0;
+    const char* offset_str = NULL;
+    const char* length_str = NULL;
+    FILE* fp = NULL;
+    uint64_t file_size = 0;
+    uint64_t offset = 0;
+    uint64_t length = 0;
+    uint64_t send_size = 0;
+    uint64_t left = 0;
+    bool ranged = false;
+    uint8_t* buf = NULL;
+    uint32_t crc_state = USB_RESPONDER_CRC32_INIT;
+    usb_responder_frame_header_t hdr;
+    bool ok = true;
 
-    memset(&out, 0, sizeof(out));
     if (!usb_responder_protocol_decode_kv(in->payload, in->header.payload_len, kvs, USB_RESPONDER_MAX_KV, &kv_count)) {
         return send_error(rt, in->header.request_id, "invalid kv payload");
     }
     path = kv_get(kvs, kv_count, "path");
+    offset_str = kv_get(kvs, kv_count, "offset");
+    length_str = kv_get(kvs, kv_count, "length");
     if (!path) {
         usb_responder_protocol_kv_free(kvs, kv_count);
         return send_error(rt, in->header.request_id, "missing path");
     }
-    if (!usb_responder_file_read(&rt->files, path, &out.payload, &payload_size)) {
-        usb_responder_protocol_kv_free(kvs, kv_count);
-        return send_error(rt, in->header.request_id, "read file failed");
+    if (offset_str) {
+        if (!parse_u64_dec(offset_str, &offset)) {
+            usb_responder_protocol_kv_free(kvs, kv_count);
+            return send_error(rt, in->header.request_id, "invalid offset");
+        }
+        ranged = true;
     }
-    if (payload_size > UINT32_MAX) {
-        free(out.payload);
+    if (length_str) {
+        if (!parse_u64_dec(length_str, &length) || length > USB_RESPONDER_MAX_PAYLOAD) {
+            usb_responder_protocol_kv_free(kvs, kv_count);
+            return send_error(rt, in->header.request_id, "invalid length");
+        }
+        ranged = true;
+    }
+    if (!usb_responder_file_open_read(&rt->files, path, &fp, &file_size)) {
         usb_responder_protocol_kv_free(kvs, kv_count);
-        return send_error(rt, in->header.request_id, "file too large");
+        return send_last_error(rt, in->header.request_id, "read file failed");
     }
     usb_responder_protocol_kv_free(kvs, kv_count);
-    out.header.type = USB_RESPONDER_MSG_FILE_GET;
-    out.header.request_id = in->header.request_id;
-    out.header.payload_len = (uint32_t)payload_size;
-    log_frame_header(rt, "tx frame begin", &out.header);
-    if (!usb_responder_protocol_write_frame(rt->ep_in_fd, &out)) {
+
+    if (ranged) {
+        /* 分段下载：[offset, offset+length) 与文件实际范围取交集。
+         * offset 越界回空 payload 当 EOF；length 缺省取剩余（上限一帧）。 */
+        uint64_t remain = offset < file_size ? file_size - offset : 0;
+        send_size = length ? length : USB_RESPONDER_MAX_PAYLOAD;
+        if (send_size > remain) {
+            send_size = remain;
+        }
+    } else {
+        /* 兼容旧主机的整文件单帧模式；大文件必须走分段 */
+        if (file_size > USB_RESPONDER_MAX_PAYLOAD) {
+            char msg[128];
+            fclose(fp);
+            snprintf(msg, sizeof(msg),
+                     "file too large: %llu bytes (limit %u), use ranged FILE_GET (offset/length)",
+                     (unsigned long long)file_size, USB_RESPONDER_MAX_PAYLOAD);
+            return send_error(rt, in->header.request_id, msg);
+        }
+        send_size = file_size;
+    }
+    buf = (uint8_t*)malloc(USB_RESPONDER_IO_CHUNK);
+    if (!buf) {
+        fclose(fp);
+        return send_error(rt, in->header.request_id, "oom");
+    }
+    if (send_size > 0 && fseeko(fp, (off_t)offset, SEEK_SET) != 0) {
+        free(buf);
+        fclose(fp);
+        return send_error(rt, in->header.request_id, "seek failed");
+    }
+
+    /* 帧头先于 payload 发出而头里有整段 CRC，只能读两遍：第一遍只算 CRC，
+     * 第二遍边读边发。内存峰值从 2×文件大小降到固定 16KB；第二遍基本命中
+     * 页缓存，多花的时间相对 USB 传输可忽略。 */
+    for (left = send_size; left > 0;) {
+        size_t n = left > USB_RESPONDER_IO_CHUNK ? USB_RESPONDER_IO_CHUNK : (size_t)left;
+        if (fread(buf, 1, n, fp) != n) {
+            free(buf);
+            fclose(fp);
+            return send_error(rt, in->header.request_id, "read file failed");
+        }
+        crc_state = usb_responder_crc32_update(crc_state, buf, n);
+        left -= n;
+    }
+    if (send_size > 0 && fseeko(fp, (off_t)offset, SEEK_SET) != 0) {
+        free(buf);
+        fclose(fp);
+        return send_error(rt, in->header.request_id, "seek failed");
+    }
+
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.type = USB_RESPONDER_MSG_FILE_GET;
+    hdr.request_id = in->header.request_id;
+    hdr.payload_len = (uint32_t)send_size;
+    log_frame_header(rt, "tx frame begin", &hdr);
+    ok = usb_responder_protocol_write_header(rt->ep_in_fd,
+                                             USB_RESPONDER_MSG_FILE_GET,
+                                             in->header.request_id,
+                                             (uint32_t)send_size,
+                                             usb_responder_crc32_final(crc_state));
+    /* 帧头一旦发出就承诺了 send_size 字节，之后必须把字节数补齐，否则下行流
+     * 错位、整条连接报废。文件若在两遍之间被改小就补零凑数——CRC 对不上，
+     * 主机按校验失败弃帧，但流仍对齐。 */
+    for (left = send_size; ok && left > 0;) {
+        size_t n = left > USB_RESPONDER_IO_CHUNK ? USB_RESPONDER_IO_CHUNK : (size_t)left;
+        size_t got = fread(buf, 1, n, fp);
+        if (got < n) {
+            memset(buf + got, 0, n - got);
+        }
+        ok = usb_responder_write_full(rt->ep_in_fd, buf, n);
+        left -= n;
+    }
+    if (ok && usb_responder_bulk_in_needs_zlp(USB_RESPONDER_HEADER_SIZE + (size_t)send_size)) {
+        ok = usb_responder_write_zlp(rt->ep_in_fd);
+    }
+    free(buf);
+    fclose(fp);
+    if (!ok) {
         if (rt->cfg.verbose) {
             fprintf(stderr, "tx frame failed: %s\n", usb_responder_last_error());
         }
-        free(out.payload);
         return false;
     }
-    log_frame_header(rt, "tx frame done", &out.header);
-    free(out.payload);
+    log_frame_header(rt, "tx frame done", &hdr);
     return true;
 }
 

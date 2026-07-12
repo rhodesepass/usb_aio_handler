@@ -50,7 +50,7 @@ static bool append_bytes(uint8_t** buf, size_t* used, size_t* cap, const void* s
     return true;
 }
 
-static bool write_limited(int fd, const uint8_t* data, size_t size) {
+static bool write_chunked(int fd, const uint8_t* data, size_t size) {
     size_t off = 0;
     while (off < size) {
         size_t n = size - off;
@@ -61,10 +61,6 @@ static bool write_limited(int fd, const uint8_t* data, size_t size) {
             return false;
         }
         off += n;
-    }
-    /* ZLP 只在整帧写完后按总帧长补一次，绝不在分片之间插入。 */
-    if (usb_responder_bulk_in_needs_zlp(size)) {
-        return usb_responder_write_zlp(fd);
     }
     return true;
 }
@@ -179,17 +175,46 @@ bool usb_responder_protocol_read_frame(
     return ok;
 }
 
-bool usb_responder_protocol_write_frame(int fd, const usb_responder_frame_t* frame) {
-    uint8_t* raw = NULL;
-    size_t raw_size = 0;
-    bool ok = false;
+bool usb_responder_protocol_write_header(
+    int fd, uint16_t type, uint32_t request_id, uint32_t payload_len, uint32_t payload_crc) {
+    uint8_t hdr[USB_RESPONDER_HEADER_SIZE];
 
-    if (!usb_responder_protocol_encode_frame(frame, &raw, &raw_size)) {
+    write_le32(hdr, USB_RESPONDER_MAGIC);
+    write_le16(hdr + 4, USB_RESPONDER_VERSION);
+    write_le16(hdr + 6, type);
+    write_le32(hdr + 8, 0);
+    write_le32(hdr + 12, request_id);
+    write_le32(hdr + 16, payload_len);
+    write_le32(hdr + 20, payload_crc);
+    return usb_responder_write_full(fd, hdr, sizeof(hdr));
+}
+
+bool usb_responder_protocol_write_frame(int fd, const usb_responder_frame_t* frame) {
+    if (!frame) {
         return false;
     }
-    ok = write_limited(fd, raw, raw_size);
-    free(raw);
-    return ok;
+    if (frame->header.payload_len > 0 && !frame->payload) {
+        return false;
+    }
+
+    /* 头和 payload 分开写，不再拼整帧缓冲——大 payload（FILE_GET/COMMAND_RESULT)
+     * 时那份拷贝是内存尖峰的一半。头单独成短包无妨，上位机都按字节流缓冲。 */
+    if (!usb_responder_protocol_write_header(
+            fd,
+            frame->header.type,
+            frame->header.request_id,
+            frame->header.payload_len,
+            usb_responder_crc32(frame->payload, frame->header.payload_len))) {
+        return false;
+    }
+    if (!write_chunked(fd, frame->payload, frame->header.payload_len)) {
+        return false;
+    }
+    /* ZLP 只在整帧写完后按总帧长补一次，绝不在分片之间插入。 */
+    if (usb_responder_bulk_in_needs_zlp(USB_RESPONDER_HEADER_SIZE + frame->header.payload_len)) {
+        return usb_responder_write_zlp(fd);
+    }
+    return true;
 }
 
 void usb_responder_protocol_frame_free(usb_responder_frame_t* frame) {

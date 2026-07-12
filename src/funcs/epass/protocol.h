@@ -72,6 +72,10 @@ bool usb_responder_protocol_decode_frame(
 bool usb_responder_protocol_read_frame(
     int fd, size_t max_payload, usb_responder_frame_t* out_frame);
 bool usb_responder_protocol_write_frame(int fd, const usb_responder_frame_t* frame);
+/* 只写 24 字节帧头（flags=0）。大 payload 流式下发用：调用方先流式算好 CRC，
+ * 写完头后分块写 payload，最后按总帧长补 ZLP（参照 write_frame 的做法）。 */
+bool usb_responder_protocol_write_header(
+    int fd, uint16_t type, uint32_t request_id, uint32_t payload_len, uint32_t payload_crc);
 void usb_responder_protocol_frame_free(usb_responder_frame_t* frame);
 
 bool usb_responder_protocol_encode_kv(
