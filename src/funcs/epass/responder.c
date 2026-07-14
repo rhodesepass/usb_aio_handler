@@ -161,6 +161,7 @@ static bool rx_read_some(responder_runtime_t* rt) {
     uint8_t* tmp = NULL;
     size_t read_size = USB_RESPONDER_IO_CHUNK;
     ssize_t r = 0;
+    int zlp_seen = 0;
     struct timespec wait_start;
 
     tmp = (uint8_t*)malloc(read_size);
@@ -208,19 +209,27 @@ static bool rx_read_some(responder_runtime_t* rt) {
         if (r < 0 && errno == EINTR) {
             continue;
         }
+        if (r == 0) {
+            /* bulk OUT 上独立的 0 长度包(ZLP)不是断连：主机在帧长为 mps 整数倍时
+             * 补的收尾包、或短包收尾后残留的 ZLP，都会让 read() 返回 0。以前一律
+             * 当 "ep_out EOF" 拆端点是稳定性 bug——吞掉重读即可。只有连续海量 0 读
+             * 才可能是真异常，兜底跳出。 */
+            if (++zlp_seen > 4096) {
+                usb_responder_set_last_error("ep_out endless ZLP");
+                free(tmp);
+                return false;
+            }
+            continue;
+        }
         break;
     }
-    if (r <= 0) {
-        if (r == 0) {
-            usb_responder_set_last_error("ep_out EOF");
-        } else {
-            char msg[256];
-            if (is_ep_shutdown_errno(errno)) {
-                rt->ep_shutdown = true;
-            }
-            snprintf(msg, sizeof(msg), "ep_out read: %s", strerror(errno));
-            usb_responder_set_last_error(msg);
+    if (r < 0) {
+        char msg[256];
+        if (is_ep_shutdown_errno(errno)) {
+            rt->ep_shutdown = true;
         }
+        snprintf(msg, sizeof(msg), "ep_out read: %s", strerror(errno));
+        usb_responder_set_last_error(msg);
         free(tmp);
         return false;
     }
@@ -253,79 +262,130 @@ static long elapsed_ms(const struct timespec* since) {
     return (now.tv_sec - since->tv_sec) * 1000 + (now.tv_nsec - since->tv_nsec) / 1000000;
 }
 
+/* 帧头 MAGIC(0x45504153) 在线上的小端字节序，用于自同步扫描。 */
+static const uint8_t RX_MAGIC_LE[4] = {0x53, 0x41, 0x50, 0x45};
+
+/* 流失步后重新对帧：从 rx_buf 偏移 1 起找下一个 MAGIC，丢弃它之前的字节。
+ * 找不到完整 MAGIC 时只保留末尾至多 3 字节(可能是跨读边界的半个 MAGIC)，
+ * 保证每次至少前进 1 字节、不会卡住。绝不 close_eps——失步是可恢复的。 */
+static void rx_resync_to_magic(responder_runtime_t* rt) {
+    size_t i;
+    if (rt->rx_size <= 1) {
+        rt->rx_size = 0;
+        return;
+    }
+    for (i = 1; i + 4 <= rt->rx_size; ++i) {
+        if (memcmp(rt->rx_buf + i, RX_MAGIC_LE, 4) == 0) {
+            memmove(rt->rx_buf, rt->rx_buf + i, rt->rx_size - i);
+            rt->rx_size -= i;
+            return;
+        }
+    }
+    {
+        size_t keep = rt->rx_size < 3 ? rt->rx_size - 1 : 3;
+        size_t drop = rt->rx_size - keep;
+        memmove(rt->rx_buf, rt->rx_buf + drop, keep);
+        rt->rx_size = keep;
+    }
+}
+
+/* 从 rx 字节流里解出一帧。关键不变量：**只有真正的端点 shutdown / OOM 才返回 false**
+ * （调用方据此才拆端点）。帧内容层面的任何错误——坏 magic、错 version、payload_len
+ * 越界、CRC 不符——都视为字节流失步，用 rx_resync_to_magic 就地重新对帧后继续读，
+ * 绝不断连。以前这些内容错一律返回 false → close_eps，一次 USB 比特翻转或一次失步就
+ * 让设备永久卡死、要重连，正是这个函数是稳定性问题的根。 */
 static bool read_frame_buffered(responder_runtime_t* rt, usb_responder_frame_t* out_frame) {
-    uint32_t payload_len = 0;
-    size_t frame_size = 0;
-    uint8_t* raw = NULL;
-    bool ok = false;
-    struct timespec frame_start;
+    for (;;) {
+        uint32_t payload_len = 0;
+        size_t frame_size = 0;
+        uint8_t* raw = NULL;
+        bool ok = false;
+        struct timespec frame_start;
 
-restart:
-    rt->rx_resynced = false;
-    clock_gettime(CLOCK_MONOTONIC, &frame_start);
-    while (rt->rx_size < USB_RESPONDER_HEADER_SIZE) {
-        if (!rx_read_some(rt)) {
+        rt->rx_resynced = false;
+        clock_gettime(CLOCK_MONOTONIC, &frame_start);
+
+        /* 1. 凑齐帧头 */
+        while (rt->rx_size < USB_RESPONDER_HEADER_SIZE) {
+            if (!rx_read_some(rt)) {
+                return false;
+            }
+            if (rt->rx_resynced) {
+                break;
+            }
+            if (rt->rx_size > 0 && rt->rx_size < USB_RESPONDER_HEADER_SIZE &&
+                elapsed_ms(&frame_start) > USB_RESPONDER_FRAME_STALE_MS) {
+                fprintf(stderr, "rx: drop %zu bytes of stale header, resync\n", rt->rx_size);
+                rt->rx_size = 0;
+                break;
+            }
+        }
+        if (rt->rx_size < USB_RESPONDER_HEADER_SIZE) {
+            continue; /* 被 stale/resync 打断，重新对帧(重置计时) */
+        }
+
+        /* 2. magic/version 不符 → 失步，扫下一个 MAGIC 续读 */
+        if (read_le32(rt->rx_buf) != USB_RESPONDER_MAGIC ||
+            read_le16(rt->rx_buf + 4) != USB_RESPONDER_VERSION) {
+            fprintf(stderr, "rx: bad header magic=0x%08x version=%u buffered=%zu, resync\n",
+                    read_le32(rt->rx_buf), read_le16(rt->rx_buf + 4), rt->rx_size);
+            rx_resync_to_magic(rt);
+            continue;
+        }
+
+        /* 3. payload_len 越界 → 长度字段不可信，按失步 resync */
+        payload_len = read_le32(rt->rx_buf + 16);
+        if (payload_len > USB_RESPONDER_MAX_PAYLOAD) {
+            fprintf(stderr, "rx: payload_len=%u too large, resync\n", payload_len);
+            rx_resync_to_magic(rt);
+            continue;
+        }
+        frame_size = USB_RESPONDER_HEADER_SIZE + (size_t)payload_len;
+
+        /* 4. 凑齐整帧 */
+        while (rt->rx_size < frame_size) {
+            if (!rx_read_some(rt)) {
+                return false;
+            }
+            if (rt->rx_resynced) {
+                break; /* rx_read_some 丢过 stale 缓冲，frame_size 作废 */
+            }
+            if (elapsed_ms(&frame_start) > USB_RESPONDER_FRAME_STALE_MS) {
+                fprintf(stderr, "rx: frame stuck at %zu/%zu bytes for >%dms, drop and resync\n",
+                        rt->rx_size, frame_size, USB_RESPONDER_FRAME_STALE_MS);
+                rt->rx_size = 0;
+                break;
+            }
+        }
+        if (rt->rx_size < frame_size) {
+            continue; /* 半帧被丢，重新对帧 */
+        }
+
+        /* 5. decode（含 CRC 校验）→ 失败也是可恢复：丢掉这一帧、扫下一个 MAGIC 续读。
+         * 长度字段自洽时下一个 MAGIC 恰在 frame_size 处，resync 会正确落位；即便是
+         * 深度失步，也能扫到真正的下一帧头。 */
+        raw = (uint8_t*)malloc(frame_size);
+        if (!raw) {
+            usb_responder_set_last_error("frame buffer oom");
             return false;
         }
-        if (rt->rx_size > 0 && rt->rx_size < USB_RESPONDER_HEADER_SIZE &&
-            elapsed_ms(&frame_start) > USB_RESPONDER_FRAME_STALE_MS) {
-            fprintf(stderr, "rx: drop %zu bytes of stale header, resync\n", rt->rx_size);
-            rt->rx_size = 0;
-            goto restart;
+        memcpy(raw, rt->rx_buf, frame_size);
+        ok = usb_responder_protocol_decode_frame(raw, frame_size, out_frame);
+        free(raw);
+        if (!ok) {
+            fprintf(stderr, "rx: frame decode/CRC failed (payload_len=%u), drop & resync\n",
+                    payload_len);
+            rx_resync_to_magic(rt);
+            continue;
         }
-    }
-    if (read_le32(rt->rx_buf) != USB_RESPONDER_MAGIC || read_le16(rt->rx_buf + 4) != USB_RESPONDER_VERSION) {
-        char msg[256];
-        snprintf(msg,
-                 sizeof(msg),
-                 "bad frame header magic=0x%08x version=%u buffered=%zu",
-                 read_le32(rt->rx_buf),
-                 read_le16(rt->rx_buf + 4),
-                 rt->rx_size);
-        usb_responder_set_last_error(msg);
-        return false;
-    }
-    payload_len = read_le32(rt->rx_buf + 16);
-    if (payload_len > USB_RESPONDER_MAX_PAYLOAD) {
-        usb_responder_set_last_error("payload too large");
-        return false;
-    }
-    frame_size = USB_RESPONDER_HEADER_SIZE + (size_t)payload_len;
-    while (rt->rx_size < frame_size) {
-        if (!rx_read_some(rt)) {
-            return false;
-        }
-        /* 半截帧被丢弃的话，缓存的 frame_size 已经作废，从新数据重新对帧 */
-        if (rt->rx_resynced) {
-            goto restart;
-        }
-        if (elapsed_ms(&frame_start) > USB_RESPONDER_FRAME_STALE_MS) {
-            fprintf(stderr, "rx: frame stuck at %zu/%zu bytes for >%dms, drop and resync\n",
-                    rt->rx_size, frame_size, USB_RESPONDER_FRAME_STALE_MS);
-            rt->rx_size = 0;
-            goto restart;
-        }
-    }
 
-    raw = (uint8_t*)malloc(frame_size);
-    if (!raw) {
-        usb_responder_set_last_error("frame buffer oom");
-        return false;
-    }
-    memcpy(raw, rt->rx_buf, frame_size);
-    if (rt->rx_size > frame_size) {
-        memmove(rt->rx_buf, rt->rx_buf + frame_size, rt->rx_size - frame_size);
-    }
-    rt->rx_size -= frame_size;
-
-    ok = usb_responder_protocol_decode_frame(raw, frame_size, out_frame);
-    free(raw);
-    if (!ok) {
-        usb_responder_set_last_error("decode frame failed");
-    } else {
+        if (rt->rx_size > frame_size) {
+            memmove(rt->rx_buf, rt->rx_buf + frame_size, rt->rx_size - frame_size);
+        }
+        rt->rx_size -= frame_size;
         log_frame_header(rt, "rx frame", &out_frame->header);
+        return true;
     }
-    return ok;
 }
 
 static bool send_kv_response(
