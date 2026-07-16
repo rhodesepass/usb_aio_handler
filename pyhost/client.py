@@ -4,7 +4,10 @@ import argparse
 import os
 import struct
 import sys
-from typing import Dict, List, Optional, Tuple
+import time
+from typing import Callable, Dict, List, Optional, Tuple
+
+ProgressCB = Callable[[int], None]
 
 import usb.core
 import usb.util
@@ -158,6 +161,7 @@ class UsbResponderClient:
         chunk_size: int = DEFAULT_CHUNK,
         desire_storage: Optional[str] = None,
         perm: Optional[str] = None,
+        progress: Optional[ProgressCB] = None,
     ) -> None:
         rid = self._next_id()
         items: List[Tuple[str, str]] = [("path", remote_path)]
@@ -178,6 +182,8 @@ class UsbResponderClient:
                 self._send_frame(P.MSG_FILE_PUT_CHUNK,
                                  chunk_payload, req_id=rid)
                 self._expect_kv(rid)
+                if progress:
+                    progress(len(piece))
 
         self._send_frame(P.MSG_FILE_PUT_END, struct_pack_u32(rid), req_id=rid)
         self._expect_kv(rid)
@@ -194,13 +200,22 @@ class UsbResponderClient:
             raise RuntimeError(f"意外类型 {fr.type}，期望 FILE_GET")
         return fr.payload
 
-    def file_get(self, remote_path: str, local_path: str, seg_size: int = 4 * 1024 * 1024) -> None:
+    def file_get(
+        self,
+        remote_path: str,
+        local_path: str,
+        seg_size: int = 4 * 1024 * 1024,
+        progress: Optional[ProgressCB] = None,
+    ) -> None:
         # 单帧 payload 上限 8MB(见 PROTOCOL.md);更大的文件用 offset/length
         # 分段拉取。≤8MB 保持单帧路径,兼容不认识 offset 参数的旧固件。
         size = int(self.file_stat(remote_path).get("size", "0"))
         if size <= MAX_PAYLOAD:
             with open(local_path, "wb") as out:
-                out.write(self._file_get_frame([("path", remote_path)]))
+                data = self._file_get_frame([("path", remote_path)])
+                out.write(data)
+                if progress:
+                    progress(len(data))
             return
         with open(local_path, "wb") as out:
             offset = 0
@@ -214,6 +229,8 @@ class UsbResponderClient:
                     break  # 文件在拉取过程中被截短,EOF
                 out.write(piece)
                 offset += len(piece)
+                if progress:
+                    progress(len(piece))
         if offset != size:
             raise RuntimeError(
                 f"分段下载不完整: 期望 {size} 字节,实际 {offset}(文件可能在传输中被修改)")
@@ -289,6 +306,59 @@ class UsbResponderClient:
         return P.decode_command_result(fr.payload)
 
 
+def _human_bytes(n: float) -> str:
+    for unit in ("B", "K", "M", "G"):
+        if n < 1024 or unit == "G":
+            return f"{n:.0f}{unit}" if unit == "B" else f"{n:.1f}{unit}"
+        n /= 1024
+    return f"{n:.1f}G"
+
+
+class _Progress:
+    # 只在 stderr 连着终端时才画进度条，避免污染管道/重定向的输出。
+    # update() 累加已传字节，最多每 0.1s 重绘一次以免频繁刷屏拖慢传输。
+    def __init__(self, total: int, label: str) -> None:
+        self.total = total
+        self.label = label
+        self.enabled = sys.stderr.isatty()
+        self.done = 0
+        self.start = time.monotonic()
+        self._last_draw = 0.0
+
+    def update(self, n: int) -> None:
+        self.done += n
+        if not self.enabled:
+            return
+        now = time.monotonic()
+        if self.done < self.total and now - self._last_draw < 0.1:
+            return
+        self._last_draw = now
+        self._draw(now)
+
+    def _draw(self, now: float) -> None:
+        elapsed = now - self.start
+        rate = self.done / elapsed if elapsed > 0 else 0
+        frac = self.done / self.total if self.total > 0 else 1.0
+        frac = min(frac, 1.0)
+        width = 24
+        filled = int(frac * width)
+        bar = "#" * filled + "-" * (width - filled)
+        line = (
+            f"\r{self.label} [{bar}] {frac * 100:5.1f}% "
+            f"{_human_bytes(self.done)}/{_human_bytes(self.total)} "
+            f"{_human_bytes(rate)}/s"
+        )
+        sys.stderr.write(line)
+        sys.stderr.flush()
+
+    def finish(self) -> None:
+        if not self.enabled:
+            return
+        self._draw(time.monotonic())
+        sys.stderr.write("\n")
+        sys.stderr.flush()
+
+
 def _remote_is_dir(cl: "UsbResponderClient", dest: str) -> bool:
     # 尾斜杠按目录意图处理，即便设备上还不存在；否则查 stat。
     if dest.endswith("/"):
@@ -310,9 +380,13 @@ def _local_perm(path: str) -> str:
 
 def _cp_one(cl: "UsbResponderClient", src: str, remote: str, args) -> None:
     perm = None if args.no_perm else (args.perm or _local_perm(src))
+    bar = _Progress(os.path.getsize(src), f"{src} -> {remote}")
     cl.file_put(src, remote, chunk_size=args.chunk,
-                desire_storage=args.desire_storage, perm=perm)
-    print(f"{src} -> {remote}")
+                desire_storage=args.desire_storage, perm=perm,
+                progress=bar.update)
+    bar.finish()
+    if not bar.enabled:
+        print(f"{src} -> {remote}")
 
 
 def _cp_dir(cl: "UsbResponderClient", src: str, remote_root: str, args) -> None:
@@ -455,13 +529,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                 else:
                     print(f"{k}={v}")
         elif args.cmd == "put":
+            bar = _Progress(os.path.getsize(args.local),
+                            f"put {args.remote}")
             cl.file_put(
                 args.local,
                 args.remote,
                 chunk_size=args.chunk,
                 desire_storage=args.desire_storage,
                 perm=args.perm,
+                progress=bar.update,
             )
+            bar.finish()
         elif args.cmd == "cp":
             if len(args.paths) < 2:
                 print("cp: 需要至少一个源和一个目标", file=sys.stderr)
@@ -482,7 +560,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     remote = _remote_join(dest, src) if dest_is_dir else dest
                     _cp_one(cl, src, remote, args)
         elif args.cmd == "get":
-            cl.file_get(args.remote, args.local)
+            total = int(cl.file_stat(args.remote).get("size", "0"))
+            bar = _Progress(total, f"get {args.remote}")
+            cl.file_get(args.remote, args.local, progress=bar.update)
+            bar.finish()
         elif args.cmd == "ls":
             files, dirs = cl.file_list(args.path)
             for name in dirs:
