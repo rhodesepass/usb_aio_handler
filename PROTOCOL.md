@@ -108,6 +108,31 @@ repeat count times:
 - `FILE_PUT_END` 成功后 `rename` 到最终文件，避免半文件污染。
 - 若 `FILE_PUT_BEGIN` 带 `perm`，在 `rename` 成功后对最终文件执行 `chmod`；`chmod` 失败则删除已落盘文件并返回 `ERROR`。
 
+**上传会话（session）生命周期**——新写客户端必看：
+
+- 设备端最多同时持有 **16 个**上传 session（`USB_RESPONDER_MAX_UPLOAD_SESSIONS`）。
+  `FILE_PUT_BEGIN` 时无空闲槽返回 `ERROR: no free upload session`。
+- session 以 transfer_id 标识（`FILE_PUT_CHUNK`/`FILE_PUT_END` 前 4 字节，缺省用帧头
+  `request_id`）。对**同一** transfer_id 重发 `FILE_PUT_BEGIN`，设备会先丢弃旧 session
+  再开新的——中断后原样重传整个上传是安全的。
+- **失败即销毁 session（关键）**：任何 `FILE_PUT_CHUNK` 写盘失败、或 `FILE_PUT_END`
+  的 `fclose`/`rename`/`chmod` 失败，设备端都会立即 `fclose` + `unlink` 掉 `.part`
+  并释放该 session。因此客户端**一旦收到 CHUNK/END 的 `ERROR`，绝不能再对同一
+  transfer_id 续发 CHUNK 或 END**（那只会得到 `ERROR: upload session not found`），
+  应视为整个上传失败，需要时从 `FILE_PUT_BEGIN` 重来。
+- `pyhost` 的 `file_put` 逐个 chunk 发一帧、等一帧应答，天然在第一个 `ERROR` 处停下
+  抛出；其他客户端若把多个 chunk 流水发出而不逐帧核对应答，会在 session 已销毁后
+  继续灌数据，全部报错。
+
+**存储空间预留**：为避免把设备写满到 0 字节（会连日志/元数据都写不进），上传时设备端
+为目标文件系统保留 **5 MiB** 空闲。检查发生在 `FILE_PUT_BEGIN`（开局就不足即拒）和上传
+途中（约每写 1 MiB 主动回写后核对一次可用空间）。可用空间跌破预留即返回
+`ERROR: insufficient storage: keep 5MB free` 并销毁 session。由于是 ~1 MiB 粒度检查，
+最坏情况会侵入预留约 1 MiB，故实际最低空闲落在 4 MiB 上下、永远到不了 0。客户端应把
+这个 `ERROR` 当作"设备没地方了"，提示用户清理后重试，而非重试原上传。上传大文件前也可
+先用 `DEVINFO` 读 `nand_free_bytes`/`sd_free_bytes` 预判（自行留同等余量），避免灌到
+一半才被拒。
+
 ## 5.3 下载文件
 
 **整文件单帧模式**（≤ 8 MiB）：
@@ -236,6 +261,18 @@ bytes[stderr_len] stderr
 - 业务错误统一返回 `ERROR`，KV: `message=<错误文本>`。
 - 协议层错误（魔数、长度、CRC 不合法）通常直接丢帧或中断当前会话。
 
+`message` 文本以底层 errno 为主、不保证稳定，客户端应展示给用户而非用于程序分支；
+但下列上传类 message 语义固定，值得识别（详见 §5.2）：
+
+| message | 触发点 | 客户端应对 |
+| --- | --- | --- |
+| `no free upload session` | `FILE_PUT_BEGIN`，16 个 session 槽用尽 | 等在途上传结束后重试 |
+| `insufficient storage: keep 5MB free` | BEGIN 或途中，可用空间跌破 5 MiB 预留 | 当作磁盘满，清理后重传 |
+| `upload session not found` | CHUNK/END 的 transfer_id 无对应 session | 通常是上一帧已失败销毁了 session，别再续发，重新 BEGIN |
+
+上述任一 `ERROR` 出现在 CHUNK/END 时，设备端 session 已销毁（§5.2），不可对同一
+transfer_id 继续发帧。
+
 ## 9. 端点与 FunctionFS 说明
 
 - 程序参数 `--ffs` 指向 FunctionFS 挂载目录（例如 `/dev/ffs-epass`）。
@@ -256,6 +293,8 @@ bytes[stderr_len] stderr
 - `usb_responder` 设备端向 `ep1` 写响应时，先单独写出 24 字节帧头，再按
   `16 KiB` 分片写出 payload（帧头会自成一个短包，主机按字节流缓冲不受影响）。**整帧全部写完后**，若帧总长是 bulk 最大包的非零整数倍，则追加一次零长度包（ZLP）收尾，以便主机在 `transferIn`/`bulkTransfer` 请求大于实际数据时能结束本次 bulk IN。ZLP 只在帧末尾发送一次，绝不在分片之间插入，否则会被主机当成提前结束甚至空读错误。判定用最大包 64（高速 512 与全速 64 的最大公约数），保证两种速率下都不会漏发；高速下偶发多余的 ZLP 由主机端容忍 0 长度读来吸收。
 - 主机端读 IN 时**必须把 0 长度读（ZLP）当作正常的传输边界**：忽略它并继续读，而不是当成超时/断开错误。真正的超时由各自的 USB API 以异常/负返回值体现。
+- 主机端读 IN 的请求长度**必须按"当前还缺的字节数"向上取整到端点包大小**，
+  不能固定发大请求依赖短包收尾（见 §9.4 第 1 条，这是 web 端曾经的必卡 bug）。
 - `pyhost` 主机端写 OUT 时按 `16 KiB` 分片；上传文件默认单个 `FILE_PUT_CHUNK` 的文件数据约为 `16 KiB - 4`（前 4 字节用于 `transfer_id`）。
 - `pyhost` 主机端读 IN 时维护内部 RX buffer，按协议帧长度重组。
 
@@ -287,6 +326,55 @@ bytes[stderr_len] stderr
 - 主机端：连接时先做 USB reset（`devman_web` 的 `connect()` 已内置
   `device.reset()`），从根上保证每次会话从干净状态开始。`pyusb` 的
   `dispose_resources()` 释放接口时会发 `SET_INTERFACE`，效果等同。
+
+### 9.4 客户端(主机端)实现踩坑清单
+
+以下坑全部在真实客户端上踩过（多数出自 `devman_web`，用宿主端 fuzz
+`devman_web/fuzz/run.mjs` 实证并回归；pyhost 因 pyusb 的读法天然免疫其中
+几条）。新写客户端（Android/桌面等）请逐条对照。
+
+1. **IN 读请求大小——最阴的一条**。设备端只在两种情况下产生 bulk IN 传输
+   边界：某次 `write()` 长度不是包大小整数倍（末包为短包），或帧总长
+   `%64==0` 时补的 ZLP。结合"帧头(24B)单独写、payload 按 16KiB 分片"的写法，
+   当 **payload 长度 `%64==0` 且不等于主机单次请求长度的整数倍**时（例如下
+   载 4096/8192 字节的文件、`COMMAND_RESULT` 恰好 64 字节即 stdout 44 字
+   节——每 64 字节踩中一次），字节流会停在整包边界上：没有短包、也不满足
+   ZLP 条件（帧总长 `%64==24`）。此时主机若固定请求 16 KiB 并等"收满或短包"，
+   会**永远等不满**，表现为随机性下载/执行命令卡死直到超时。
+   正确做法：按"当前还缺的字节数"向上取整到端点包大小发起读请求，收满即
+   完成，不依赖短包（pyusb `read(max(size, mps))` 天然如此；WebUSB
+   `transferIn`、Android `bulkTransfer` 都必须自己这么做）。
+2. **主机写 OUT 同样要补 ZLP**。主机发出的帧总长是包大小整数倍时须追加一次
+   零长度 `transferOut`，否则设备端 16 KiB 的 `read()` 等不到短包，请求帧
+   挂在内核里、设备不应答（§9.1 的 ZLP 规则是双向义务）。
+3. **坏帧不许抛错留缓冲，要 resync**。主机收到坏 magic/version、
+   `payload_len` 越界、CRC 不符时，如果只是抛异常而不消费缓冲，那个坏头会
+   永久留在 RX buffer 里，之后每个请求（包括重试和判活）都立刻死于同一个
+   残头——一次比特错/一段垃圾就报废整条连接。必须像设备端
+   `read_frame_buffered` 一样：视为失步，扫描下一个 MAGIC
+   （小端字节序 `53 41 50 45`）重新对帧后继续收。
+4. **半截帧要有 FRAME_STALE 等价物**。断帧的前缀往往带着**真 MAGIC**（就是
+   响应帧被截断的头几个字节），后续新响应的字节会恰好补进 `payload_len` 字
+   段的位置，拼出一个"magic/version 全对、长度巨大"的假帧头——第 3 条的
+   resync 识别不了它，只会一轮轮空等超时。主机在读超时/传输失败时应把 RX
+   buffer 里的残留字节整体丢弃（设备端靠 5s/10s 帧龄计时做同样的事）。
+5. **超时恢复的三件事**。读写超时后：(a) 对设备做 USB reset 解除挂起的
+   transfer 并清零设备端协议状态；(b) reset 成功后**同时清空宿主 RX
+   buffer**——设备状态清了、宿主还留着半帧，下个请求照样把残头当帧解析；
+   (c) reset 不可用的平台（WinUSB 常见）上，超时放弃等待的那个 IN transfer
+   仍挂在内核队列里，设备下一批数据会**先落进它**——再发一个新请求只会两边
+   互相偷字节。正确做法是把未决的 IN transfer 记下来复用（单飞），下次读继
+   续等同一个，完成后字节照常进 RX buffer。
+6. **所有响应都要核对 `request_id`**。超时/失败事务的应答可能迟到，混在下
+   一个事务的响应前面。rid 不符的帧应当**静默丢弃继续收**（等价 pyhost 的
+   drain），而不是当"响应类型错误"报出去；只对 rid 相符的帧检查类型。注意
+   别只在部分请求类型上做（web 端曾只在 KV 类响应核对，`FILE_GET`/
+   `COMMAND_RESULT`/`DEVINFO` 漏掉了）。
+7. **事务必须串行化**。协议是半双工"一问一答"，UI 并发触发的操作要在客户端
+   排队（mutex/队列），交错发帧会让请求与响应错位、永久失步。
+8. **回归工具**：`devman_web/fuzz/` 有按 USB 包粒度仿真设备端的宿主协议栈
+   fuzz（边界扫描 + 故障注入 + 随机），上述 1/3/4/5/6 都有对应用例；改两侧
+   帧收发逻辑后建议跑一遍 `node fuzz/run.mjs`。
 
 ## 10. Windows WinUSB 说明
 

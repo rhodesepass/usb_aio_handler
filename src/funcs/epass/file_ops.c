@@ -22,6 +22,21 @@
  * 都有界，避免那种无界长停顿。 */
 #define USB_RESPONDER_UPLOAD_SYNC_INTERVAL (1u << 20)
 
+/* 上传时给文件系统留出的最小空闲，防止把 NAND 写满到 0 字节导致后续连日志/元数据
+ * 都写不进去。按 1MB 的回写节奏做检查，最坏只会侵入储备约 1MB，5MB 足够兜底。 */
+#define USB_RESPONDER_UPLOAD_RESERVE_BYTES (5u << 20)
+
+/* 返回该会话目标文件系统当前是否还满足预留空间。无法 statvfs 时放行，避免误杀。 */
+static bool upload_reserve_ok(usb_responder_upload_session_t* session) {
+    struct statvfs sv;
+    int fd = session->fp ? fileno(session->fp) : -1;
+
+    if (fd < 0 || fstatvfs(fd, &sv) != 0) {
+        return true;
+    }
+    return (uint64_t)sv.f_bavail * (uint64_t)sv.f_frsize >= USB_RESPONDER_UPLOAD_RESERVE_BYTES;
+}
+
 static void upload_pace_writeback(usb_responder_upload_session_t* session) {
     int fd;
     if (!session->fp || fflush(session->fp) != 0) {
@@ -303,6 +318,15 @@ bool usb_responder_file_begin_upload(
         set_file_error("fopen", session->temp_path);
         return false;
     }
+    /* 开局就没空间的话直接拒，别等写了 1MB 才发现。 */
+    if (!upload_reserve_ok(session)) {
+        usb_responder_set_last_error("insufficient storage: keep 5MB free");
+        fclose(session->fp);
+        unlink(session->temp_path);
+        session->fp = NULL;
+        session->used = false;
+        return false;
+    }
     session->transfer_id = transfer_id;
     session->bytes_written = 0;
     session->synced_bytes = 0;
@@ -334,6 +358,14 @@ bool usb_responder_file_append_upload_chunk(
     if (session->bytes_written - session->synced_bytes >= USB_RESPONDER_UPLOAD_SYNC_INTERVAL) {
         upload_pace_writeback(session);
         session->synced_bytes = session->bytes_written;
+        /* 回写后空闲已是真实值，跌破储备就整段作废，避免把设备写爆。 */
+        if (!upload_reserve_ok(session)) {
+            usb_responder_set_last_error("insufficient storage: keep 5MB free");
+            fclose(session->fp);
+            unlink(session->temp_path);
+            memset(session, 0, sizeof(*session));
+            return false;
+        }
     }
     return true;
 }

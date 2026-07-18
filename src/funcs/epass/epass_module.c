@@ -37,6 +37,7 @@ static void *epass_thread(void *arg) {
         .stop = &E.stop,
         .on_event = on_event,
         .on_ready = on_ready,
+        .verbose = (g_aio_log_level >= AIO_LOG_DEBUG),
     };
     bool ok = usb_responder_run(&cfg);
     if (!ok && !E.stop) {
