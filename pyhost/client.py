@@ -82,6 +82,7 @@ class UsbResponderClient:
             raise RuntimeError("未找到 bulk IN/OUT 端点（期望 0x81 / 0x02）")
         self._req = 0
         self._rxbuf = bytearray()
+        self._device_sends_zlp = True
         self._rx_read_size = USB_REQUEST_CHUNK
 
     def close(self) -> None:
@@ -120,7 +121,25 @@ class UsbResponderClient:
             self._read_some(frame_size - len(self._rxbuf))
         raw = bytes(self._rxbuf[:frame_size])
         del self._rxbuf[:frame_size]
+        self._drain_device_zlp(frame_size)
         return P.decode_frame(raw)
+
+    def _drain_device_zlp(self, frame_size: int) -> None:
+        # ZLP 修复前的固件会在应答帧总长 %64==0 时补一个零长包（判据固定 64：
+        # 设备拿不到协商速率，一律按全速/高速的公约数补）。这个包没人要——
+        # 主机是按“还缺多少字节”读的、收满就走，不会再读一次；而设备那边
+        # write(fd,"",0) 会一直阻塞到主机取走它，阻塞期间它不读 OUT，主机的
+        # 下一个请求被 UDC 一路 NAK，双方互等（PROTOCOL.md §9.4.7）。
+        # 修好的固件不再补 ZLP，所以第一次读空就把这套逻辑关掉。
+        if not self._device_sends_zlp or frame_size % 64 != 0:
+            return
+        try:
+            chunk = self._ep_in.read(self._ep_in.wMaxPacketSize, timeout=200)
+        except usb.core.USBError:
+            self._device_sends_zlp = False   # 没等到 ZLP：固件已修
+            return
+        if chunk:  # 读到的是真数据（迟到帧），不能丢
+            self._rxbuf.extend(bytes(chunk))
 
     def _read_some(self, size: int) -> None:
         # 用端点 wMaxPacketSize 作为最小读取单元：

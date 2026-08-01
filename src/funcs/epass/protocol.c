@@ -207,14 +207,17 @@ bool usb_responder_protocol_write_frame(int fd, const usb_responder_frame_t* fra
             usb_responder_crc32(frame->payload, frame->header.payload_len))) {
         return false;
     }
-    if (!write_chunked(fd, frame->payload, frame->header.payload_len)) {
-        return false;
-    }
-    /* ZLP 只在整帧写完后按总帧长补一次，绝不在分片之间插入。 */
-    if (usb_responder_bulk_in_needs_zlp(USB_RESPONDER_HEADER_SIZE + frame->header.payload_len)) {
-        return usb_responder_write_zlp(fd);
-    }
-    return true;
+    /* 这里以前按帧总长 %64==0 补一个 ZLP 收尾。取消了，原因有两条：
+     * 1. 它永远不可能有用。头(24B)和 payload 是分开 write 的、各自成传输，
+     *    补 ZLP 的条件 (24+payload)%64==0 等价于 payload%64==40，也就是
+     *    payload 永远不是 64 的倍数；16KiB 分片又 %64==0，所以末片必然是
+     *    短包——ZLP 恰好只在流已经有传输边界时才触发。
+     * 2. 它会死锁。write(fd,"",0) 阻塞到主机把 ZLP 取走为止，而三个主机
+     *    (devman_web / pyhost / devmanager) 都是按"还缺多少字节"读的、收满
+     *    就走，不会多读一次；阻塞期间本进程不读 ep_out，主机的下一个请求被
+     *    UDC 一路 NAK，双方互等。真机上应答帧长每 64 个撞一次，表现为随机卡死。
+     * 主机侧读 IN 不依赖短包收尾(PROTOCOL.md §9.4.1)，去掉它没有兼容性问题。 */
+    return write_chunked(fd, frame->payload, frame->header.payload_len);
 }
 
 void usb_responder_protocol_frame_free(usb_responder_frame_t* frame) {

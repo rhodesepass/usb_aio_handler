@@ -248,7 +248,7 @@ bool usb_responder_storage_info_read(usb_responder_storage_info_t* out) {
     return true;
 }
 
-void usb_responder_file_ops_shutdown(usb_responder_file_ops_t* ops) {
+void usb_responder_file_abort_all_uploads(usb_responder_file_ops_t* ops) {
     if (!ops) {
         return;
     }
@@ -261,6 +261,10 @@ void usb_responder_file_ops_shutdown(usb_responder_file_ops_t* ops) {
         }
     }
     memset(ops->sessions, 0, sizeof(ops->sessions));
+}
+
+void usb_responder_file_ops_shutdown(usb_responder_file_ops_t* ops) {
+    usb_responder_file_abort_all_uploads(ops);
 }
 
 bool usb_responder_file_begin_upload(

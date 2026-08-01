@@ -640,9 +640,6 @@ static bool handle_file_get(responder_runtime_t* rt, const usb_responder_frame_t
         ok = usb_responder_write_full(rt->ep_in_fd, buf, n);
         left -= n;
     }
-    if (ok && usb_responder_bulk_in_needs_zlp(USB_RESPONDER_HEADER_SIZE + (size_t)send_size)) {
-        ok = usb_responder_write_zlp(rt->ep_in_fd);
-    }
     free(buf);
     fclose(fp);
     if (!ok) {
@@ -1100,6 +1097,7 @@ static bool process_ep0_events(responder_runtime_t* rt, bool* enabled, bool* sho
             }
             *enabled = false;
             close_eps(rt);
+            usb_responder_file_abort_all_uploads(&rt->files);
             if (rt->cfg.on_event) rt->cfg.on_event(rt->cfg.event_ctx, USB_RESP_EVT_DISABLE);
             break;
         case FUNCTIONFS_SUSPEND:

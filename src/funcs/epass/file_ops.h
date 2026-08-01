@@ -57,6 +57,9 @@ bool usb_responder_file_append_upload_chunk(
     usb_responder_file_ops_t* ops, uint32_t transfer_id, const uint8_t* data, size_t size);
 bool usb_responder_file_finish_upload(usb_responder_file_ops_t* ops, uint32_t transfer_id);
 bool usb_responder_file_abort_upload(usb_responder_file_ops_t* ops, uint32_t transfer_id);
+/* 悬挂的 BEGIN 会占住 session 槽位且无超时回收；主机断开(DISABLE/UNBIND)时必须
+ * 全部销毁，否则 16 次中断上传后 session 表被永久打满。 */
+void usb_responder_file_abort_all_uploads(usb_responder_file_ops_t* ops);
 
 /* 打开待下发的文件并返回大小；内容由调用方分块流式读走，用完自行 fclose。 */
 bool usb_responder_file_open_read(

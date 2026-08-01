@@ -752,28 +752,24 @@ int handle_ffs_ep0(usb_gadget * ctx)
 	fd_set read_set;
 	struct usb_functionfs_event event;
 	int status;
+	int enum_window = 40; /* 秒；收到首个 ep0 事件后清零，见下面 select 处的说明 */
 
 	PRINT_DEBUG("handle_ffs_ep0 : Entering...");
-	timeout.tv_sec = 40;
-	timeout.tv_usec = 0;
 
-	while (!ctx->stop)
+	while (!ctx->stop && !shutdown_requested)
 	{
 		FD_ZERO(&read_set);
 		FD_SET(ctx->usb_device, &read_set);
 
-		if(timeout.tv_sec)
-		{
-			ret = select(ctx->usb_device+1, &read_set, NULL, NULL, &timeout);
-		}
-		else
-		{
-			PRINT_DEBUG("Select without timeout");
-			ret = select(ctx->usb_device+1, &read_set, NULL, NULL, NULL);
-		}
-
-		if(ctx->wait_connection && ret == 0 )
-			continue;
+		/* 收到首个事件前是"等主机枚举"的 40s 窗口，之后转 1s 轮询。
+		 * 这里不能像原来那样转成无 timeout 的 select：mtp_stop() 只发一发
+		 * SIGUSR1，它若赶在本线程进入 select 之前送达就被 no-op handler 吃掉；
+		 * 而那时 manager 已经解绑 UDC，ep0 再不会产生任何事件 —— select 永不
+		 * 返回，mtp_stop 的 pthread_join 跟着永久阻塞，manager 主循环(切换 +
+		 * ctl socket)整个死掉，主机侧表现为 USB 设备彻底消失。 */
+		timeout.tv_sec = enum_window ? enum_window : 1;
+		timeout.tv_usec = 0;
+		ret = select(ctx->usb_device+1, &read_set, NULL, NULL, &timeout);
 
 		if( ret < 0 )
 		{
@@ -786,9 +782,18 @@ int handle_ffs_ep0(usb_gadget * ctx)
 		}
 
 		if( ret == 0 )
-			return ret;
+		{
+			/* 运行期的空转：唯一目的就是回到 while 去看 shutdown_requested */
+			if( !enum_window )
+				continue;
 
-		timeout.tv_sec = 0;
+			if( ctx->wait_connection )
+				continue;
+
+			return ret; /* 枚举窗口内主机没露面：交回 manager，由它退回 greeter */
+		}
+
+		enum_window = 0;
 
 		ret = read(ctx->usb_device, &event, sizeof(event));
 
@@ -828,9 +833,8 @@ int handle_ffs_ep0(usb_gadget * ctx)
 			case FUNCTIONFS_DISABLE:
 				PRINT_DEBUG("EP0 FFS DISABLE");
 				mtp_module_bus_event(1);
-				// Set timeout for a reconnection during the enumeration...
-				timeout.tv_sec = 0;
-				timeout.tv_usec = 0;
+				// 重连等待现在由循环顶部统一的 1s 轮询覆盖（原来这里改 timeout
+				// 是为了切到"无限等"，那正是死锁成因）。
 
 				// Stop the main rx thread.
 				ctx->stop = 1;

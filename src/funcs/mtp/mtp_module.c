@@ -10,6 +10,7 @@
 #include "usb_gadget_fct.h"
 #include "default_cfg.h"
 
+#include <errno.h>
 #include <pthread.h>
 #include <semaphore.h>
 #include <signal.h>
@@ -30,6 +31,7 @@ static struct {
     uf_event_sink_t *sink;
     sem_t ready;      /* 描述符写完后 post，start() 据此才返回，避免过早 bind UDC */
     bool ready_posted;
+    sem_t done;       /* ep0 线程退出前 post，stop() 据此做带超时的回收 */
 } MT;
 
 static void mark_ready(void) {
@@ -107,6 +109,7 @@ static void *mtp_thread(void *arg) {
         log_info("mtp: session ended (failed=%d)", failed);
         MT.sink->emit(MT.sink, UF_EVT_FATAL);
     }
+    sem_post(&MT.done);
     return NULL;
 }
 
@@ -131,8 +134,10 @@ static int mtp_start(uf_event_sink_t *sink) {
     shutdown_requested = 0;
     MT.ready_posted = false;
     sem_init(&MT.ready, 0, 0);
+    sem_init(&MT.done, 0, 0);
     if (aio_thread_create(&MT.thread, mtp_thread, NULL, 64 * 1024) != 0) {
         sem_destroy(&MT.ready);
+        sem_destroy(&MT.done);
         return -1;
     }
     MT.running = true;
@@ -149,9 +154,27 @@ static int mtp_start(uf_event_sink_t *sink) {
 static void mtp_stop(void) {
     if (!MT.running) return;
     shutdown_requested = 1;
-    /* 打断 handle_ffs_ep0 的阻塞 select（manager 已解绑 UDC，事件流也会推它一把） */
+    /* 戳一下，打断可能阻塞在 ep 读写上的 I/O。但不能只靠这一发：信号若赶在
+     * ep0 线程进入 select 之前送达，就被 no-op handler 吃掉了 —— 真正保底的是
+     * handle_ffs_ep0 里 1s 的 select 超时。 */
     pthread_kill(MT.thread, SIGUSR1);
-    pthread_join(MT.thread, NULL);
+
+    /* 带超时地回收：stop() 是 manager 主循环同步调用的，在这儿无限期 join
+     * 等于把整个状态机(切换 + ctl socket)一起赔进去。 */
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += 6;
+    int rc;
+    while ((rc = sem_timedwait(&MT.done, &ts)) != 0 && errno == EINTR)
+        ;
+    if (rc != 0) {
+        /* 宁可泄漏一个线程，也不能让 manager 死掉：至少 USB 还能切回 greeter */
+        log_error("mtp: ep0 线程 6s 未退出，detach 放弃回收");
+        pthread_detach(MT.thread);
+    } else {
+        pthread_join(MT.thread, NULL);
+        sem_destroy(&MT.done);
+    }
     MT.running = false;
     MT.sink = NULL;
 }
