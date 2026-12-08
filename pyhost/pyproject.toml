@@ -1,0 +1,8 @@
+[project]
+name = "pyhost"
+version = "0.1.0"
+description = "usb_aio_handler epass 模式上位机（pyusb），协议见仓库根目录 PROTOCOL.md；buildroot 里以 host-usb_aio_handler 装成 usbaiohost"
+requires-python = ">=3.10"
+dependencies = [
+    "pyusb>=1.2.1",
+]
