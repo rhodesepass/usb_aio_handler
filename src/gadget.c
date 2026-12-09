@@ -3,6 +3,7 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mount.h>
@@ -17,6 +18,7 @@
 /* 当前已 prepare 的 function（用于下次切换时拆除） */
 static gadget_func_cfg_t s_cur;
 static bool s_cur_valid;
+static int s_frame_fd = -1;
 /* 每次切换递增，打散 Windows 的描述符缓存 */
 static unsigned s_bcd_device = 0x0100;
 
@@ -52,6 +54,8 @@ static char *first_udc(char *buf, size_t cap) {
 }
 
 void gadget_unbind_udc(void) {
+    if (s_frame_fd >= 0) close(s_frame_fd);
+    s_frame_fd = -1;
     /* 解绑让阻塞在 ep read/write 的模块线程拿到 -ESHUTDOWN */
     wfile(GROOT "/UDC", "\n");
 }
@@ -64,6 +68,9 @@ int gadget_bind_udc(void) {
             return -1;
         }
         if (wfile(GROOT "/UDC", udc)) {
+            char path[300];
+            snprintf(path, sizeof(path), "/sys/class/udc/%s/frame_number", udc);
+            s_frame_fd = open(path, O_RDONLY | O_CLOEXEC);
             log_info("gadget: bound to %s", udc);
             return 0;
         }
@@ -71,6 +78,16 @@ int gadget_bind_udc(void) {
         usleep(200 * 1000);
     }
     return -1;
+}
+
+int gadget_frame_number(void) {
+    if (s_frame_fd < 0) return -1;
+    char text[32];
+    ssize_t len = pread(s_frame_fd, text, sizeof(text) - 1, 0);
+    if (len <= 0) return -1;
+    text[len] = '\0';
+    int frame;
+    return sscanf(text, "%d", &frame) == 1 ? frame : -1;
 }
 
 /* 拆掉一个 function 的痕迹（config symlink + function 目录 + ffs mount） */

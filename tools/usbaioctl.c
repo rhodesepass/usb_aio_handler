@@ -9,7 +9,7 @@
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s status|greeter|select <func>|none|resume\n", argv[0]);
+        fprintf(stderr, "usage: %s status|menu|greeter|select <func>|none|resume\n", argv[0]);
         return 2;
     }
 

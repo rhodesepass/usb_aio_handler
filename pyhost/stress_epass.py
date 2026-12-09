@@ -193,7 +193,7 @@ def pick_storage(info: Dict[str, str]) -> Tuple[str, str, int]:
         if free > 16 * 1024 * 1024:
             return "/sd/epass_stress", "sd", free
     free = int(info.get("nand_free_bytes", "0"))
-    return "/root/epass_stress", "nand", free
+    return "/root/.epass/epass_stress", "nand", free
 
 
 def cat_quick(ctx: Ctx, root: str, storage: str) -> None:
@@ -397,7 +397,7 @@ def cat_enospc(ctx: Ctx, info: Dict[str, str]) -> None:
         ctx.rep.add(cat, "fill_nand", "ERR", f"nand_free={free}B 不适合此测试，跳过")
         return
     target = free + 2 * 1024 * 1024   # 必然装不下
-    remote = "/root/epass_stress/fill.bin"
+    remote = "/root/.epass/epass_stress/fill.bin"
 
     def fill():
         data_block = pattern_big(DEFAULT_CHUNK * 64, seed=5)  # ~1MB 循环用

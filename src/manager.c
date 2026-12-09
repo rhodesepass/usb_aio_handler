@@ -14,18 +14,20 @@
 #include <time.h>
 #include <unistd.h>
 
-typedef enum {
-    ST_GREETER = 0, /* greeter 已绑，等 ENABLE */
-    ST_ASKING,      /* 已发 UI 会话，greeter 保持枚举（P4 接通） */
-    ST_ACTIVE,      /* 选定功能已绑 */
-    ST_SNOOZE,      /* 用户拒绝，greeter 保持枚举但不再弹窗 */
-    ST_NONE,        /* 已让出 UDC（usbctl serial/rndis） */
-} mgr_state_t;
+#ifndef USB_MODE_DIR
+#define USB_MODE_DIR "/root/.epass"
+#endif
+#define USB_MODE_PATH USB_MODE_DIR "/epass_usb_mode"
+#define USB_MODE_TEMP USB_MODE_PATH ".tmp"
+#define USB_FRAME_SAMPLE_MS 250
+#define USB_FRAME_MAX_GAP_MS 1000
 
-static const char *state_name(mgr_state_t s) {
-    static const char *n[] = { "GREETER", "ASKING", "ACTIVE", "SNOOZE", "NONE" };
-    return n[s];
-}
+static const usb_func_id_t choice_func[] = {
+    [UIX_USB_CHOICE_MTP] = USB_FUNC_MTP,
+    [UIX_USB_CHOICE_EPASS] = USB_FUNC_EPASS,
+    [UIX_USB_CHOICE_FIDO] = USB_FUNC_FIDO,
+    [UIX_USB_CHOICE_CHARGE_ONLY] = USB_FUNC_GREETER,
+};
 
 typedef struct {
     uint32_t gen;
@@ -34,24 +36,35 @@ typedef struct {
 } evt_msg_t;
 
 static struct {
-    mgr_state_t state;
     int current;         /* usb_func_id_t，-1 = 无 */
+    uint32_t preferred;
     uint32_t gen;
     int evt_pipe[2];
     int ctl_fd;
-    int timerfd;         /* SUSPEND 持续计时 */
-    bool suspended;
+    int timerfd;
+    bool loss_pending;
     bool gadget_ready;
-    bool host_up;        /* greeter 收到 ENABLE 且未 DISABLE */
+    bool connected;
+    int last_frame;
+    int64_t frame_changed_ms;
+    int64_t next_frame_ms;
     uint32_t suspend_timeout_ms;
     uf_event_sink_t sink;
     volatile int stop;
-    /* UIX 会话（ASKING 态） */
+    bool ask_requested;
+    bool ask_manual;
     ui_ipc_client_t ui;
     uint32_t ask_session;
     int64_t next_ask_ms; /* drm 未就绪/冲突时的重试节流 */
-} M = { .current = -1, .evt_pipe = { -1, -1 }, .ctl_fd = -1, .timerfd = -1,
+} M = { .current = -1, .last_frame = -1, .preferred = UIX_USB_CHOICE_COUNT,
+        .evt_pipe = { -1, -1 }, .ctl_fd = -1, .timerfd = -1,
         .ui = { .fd = -1 } };
+
+static const char *state_name(void) {
+    if (M.ask_session) return "ASKING";
+    if (M.current < 0) return "NONE";
+    return M.current == USB_FUNC_GREETER ? "GREETER" : "ACTIVE";
+}
 
 static int64_t now_ms(void) {
     struct timespec ts;
@@ -68,16 +81,19 @@ static void sink_emit(uf_event_sink_t *sink, usb_func_event_t evt) {
     (void)w; /* 管道满就丢，manager 靠状态自洽 */
 }
 
-static void arm_suspend_timer(void) {
+static void arm_loss_timer(void) {
+    if (!M.connected || M.loss_pending) return;
     struct itimerspec its = { 0 };
     its.it_value.tv_sec = M.suspend_timeout_ms / 1000;
     its.it_value.tv_nsec = (M.suspend_timeout_ms % 1000) * 1000000L;
     timerfd_settime(M.timerfd, 0, &its, NULL);
+    M.loss_pending = true;
 }
 
-static void disarm_suspend_timer(void) {
+static void disarm_loss_timer(void) {
     struct itimerspec its = { 0 };
     timerfd_settime(M.timerfd, 0, &its, NULL);
+    M.loss_pending = false;
 }
 
 /* ---- UIX 会话 ---- */
@@ -88,14 +104,75 @@ static void end_ask(bool cancel_remote) {
         M.ask_session = 0;
     }
     ui_ipc_disconnect(&M.ui);
+    M.ask_requested = false;
+    M.ask_manual = false;
 }
 
-static uint32_t compiled_func_mask(void) {
-    uint32_t mask = UIX_FUNC_MASK_CHARGE_ONLY;
-    if (usb_func_table[USB_FUNC_MTP]) mask |= UIX_FUNC_MASK_MTP;
-    if (usb_func_table[USB_FUNC_EPASS]) mask |= UIX_FUNC_MASK_EPASS;
-    if (usb_func_table[USB_FUNC_FIDO]) mask |= UIX_FUNC_MASK_FIDO;
-    return mask;
+static bool choice_available(uint32_t choice) {
+    return choice < UIX_USB_CHOICE_COUNT && usb_func_table[choice_func[choice]];
+}
+
+static const char *choice_name(uint32_t choice) {
+    return choice == UIX_USB_CHOICE_CHARGE_ONLY ? "charge" : usb_func_table[choice_func[choice]]->name;
+}
+
+static void load_preference(void) {
+    FILE *f = fopen(USB_MODE_PATH, "r");
+    if (!f) {
+        if (errno != ENOENT) log_error("usb mode: read: %s", strerror(errno));
+        return;
+    }
+    char line[32];
+    if (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        for (uint32_t choice = 0; choice < UIX_USB_CHOICE_COUNT; ++choice) {
+            if (choice_available(choice) && strcmp(line, choice_name(choice)) == 0) {
+                M.preferred = choice;
+                break;
+            }
+        }
+    }
+    fclose(f);
+}
+
+static void remember_choice(uint32_t choice) {
+    if (M.preferred == choice) return;
+    FILE *f = fopen(USB_MODE_TEMP, "w");
+    if (!f) {
+        log_error("usb mode: open: %s", strerror(errno));
+        return;
+    }
+    bool saved = fprintf(f, "%s\n", choice_name(choice)) > 0 &&
+                 fflush(f) == 0 && fsync(fileno(f)) == 0;
+    if (fclose(f) != 0) saved = false;
+    if (!saved || rename(USB_MODE_TEMP, USB_MODE_PATH) != 0) {
+        log_error("usb mode: save: %s", strerror(errno));
+        unlink(USB_MODE_TEMP);
+        return;
+    }
+    M.preferred = choice;
+    int dir = open(USB_MODE_DIR, O_DIRECTORY | O_CLOEXEC);
+    if (dir < 0 || fsync(dir) != 0)
+        log_error("usb mode: sync directory: %s", strerror(errno));
+    if (dir >= 0) close(dir);
+}
+
+static uint32_t current_choice(void) {
+    if (!M.connected) return M.preferred;
+    if (M.current == USB_FUNC_GREETER)
+        return M.preferred == UIX_USB_CHOICE_CHARGE_ONLY ? M.preferred : UIX_USB_CHOICE_COUNT;
+    for (uint32_t choice = 0; choice < UIX_USB_CHOICE_COUNT; ++choice) {
+        if (M.current == (int)choice_func[choice]) return choice;
+    }
+    return UIX_USB_CHOICE_COUNT;
+}
+
+static uint32_t usb_select_options(uint32_t current) {
+    uint32_t options = M.ask_manual ? UIX_USB_SELECT_MANUAL : 0;
+    for (uint32_t choice = 0; choice < UIX_USB_CHOICE_COUNT; ++choice)
+        if (choice_available(choice)) options |= 1u << choice;
+    if (choice_available(current)) options |= 1u << (current + UIX_USB_CURRENT_SHIFT);
+    return options;
 }
 
 static void try_ask(void) {
@@ -106,11 +183,11 @@ static void try_ask(void) {
         log_debug("ask: drm_app_neo unreachable, retrying");
         return;
     }
-    /* 60s 无人操作由 drm 侧超时收屏 */
-    int rc = ui_ipc_usb_select_start(&M.ui, compiled_func_mask(), 60000, &M.ask_session);
+    uint32_t current = current_choice();
+    uint32_t timeout_ms = M.ask_manual || current == UIX_USB_CHOICE_COUNT ? 60000 : 30000;
+    int rc = ui_ipc_usb_select_start(&M.ui, usb_select_options(current), timeout_ms, &M.ask_session);
     if (rc == 0) {
         log_info("ask: UI session %u started", M.ask_session);
-        M.state = ST_ASKING;
     } else {
         /* -2 = 屏上已有别的弹窗，稍后重试；其他失败同样节流重试 */
         log_info("ask: start failed (%d)", rc);
@@ -120,31 +197,25 @@ static void try_ask(void) {
 
 static int switch_to(usb_func_id_t id);
 
+static int apply_choice(uint32_t choice) {
+    usb_func_id_t id = choice_func[choice];
+    return M.current == (int)id ? 0 : switch_to(id);
+}
+
 static void on_ask_result(void) {
     uint32_t state = UIX_PENDING, choice = 0;
     int rc = ui_ipc_session_poll(&M.ui, M.ask_session, &state, &choice);
     if (rc != 0) {
-        log_info("ask: poll failed (%d), snooze", rc);
+        log_info("ask: poll failed (%d)", rc);
         end_ask(false);
-        M.state = ST_SNOOZE;
         return;
     }
     if (state == UIX_PENDING) return;
 
     end_ask(false); /* 终态已被取走，drm 侧会话已释放 */
-    if (state == UIX_CONFIRMED) {
-        switch (choice) {
-            case UIX_USB_CHOICE_MTP:   switch_to(USB_FUNC_MTP); return;
-            case UIX_USB_CHOICE_EPASS: switch_to(USB_FUNC_EPASS); return;
-            case UIX_USB_CHOICE_FIDO:  switch_to(USB_FUNC_FIDO); return;
-            case UIX_USB_CHOICE_CHARGE_ONLY:
-            default:
-                break;
-        }
-    }
-    /* 拒绝/超时/取消/仅充电：本次插入不再打扰 */
-    log_info("ask: user declined (state=%u choice=%u), snooze", state, choice);
-    M.state = ST_SNOOZE;
+    if (state == UIX_CONFIRMED && choice_available(choice) &&
+        (!M.connected || apply_choice(choice) == 0))
+        remember_choice(choice);
 }
 
 /* ---- 切换 ---- */
@@ -153,8 +224,7 @@ static void stop_current(void) {
     gadget_unbind_udc(); /* 先解绑：阻塞的 ep I/O 拿到 -ESHUTDOWN 才能收线程 */
     usb_func_table[M.current]->stop();
     M.current = -1;
-    M.suspended = false;
-    disarm_suspend_timer();
+    M.last_frame = -1;
 }
 
 static int switch_to(usb_func_id_t id) {
@@ -164,8 +234,6 @@ static int switch_to(usb_func_id_t id) {
         return -1;
     }
     log_info("switch: -> %s", ops->name);
-    end_ask(true); /* 屏上还挂着选择框就撤掉 */
-    M.host_up = false; /* 重新枚举后由新 ENABLE 置位 */
     stop_current();
 
     if (!M.gadget_ready) {
@@ -193,8 +261,7 @@ static int switch_to(usb_func_id_t id) {
         goto fail;
     }
     M.current = (int)id;
-    M.state = (id == USB_FUNC_GREETER) ? ST_GREETER : ST_ACTIVE;
-    log_info("switch: %s up, state=%s", ops->name, state_name(M.state));
+    log_info("switch: %s up", ops->name);
     return 0;
 
 fail:
@@ -203,47 +270,42 @@ fail:
     M.gadget_ready = false;
     if (id != USB_FUNC_GREETER) {
         log_info("switch: falling back to greeter");
-        return switch_to(USB_FUNC_GREETER);
+        switch_to(USB_FUNC_GREETER);
     }
-    M.state = ST_NONE;
     return -1;
 }
 
 /* ---- 模块事件处理 ---- */
 static void on_func_event(const evt_msg_t *m) {
-    if (m->gen != M.gen) {
+    if (m->gen != M.gen || M.current != m->id) {
         log_debug("evt: stale (gen %u != %u), drop", m->gen, M.gen);
         return;
     }
     static const char *en[] = { "ENABLE", "DISABLE", "SUSPEND", "RESUME", "FATAL" };
     log_info("evt: %s from %s (state=%s)", en[m->evt], usb_func_table[m->id]->name,
-             state_name(M.state));
+             state_name());
 
     switch ((usb_func_event_t)m->evt) {
         case UF_EVT_ENABLE:
-            M.suspended = false;
-            disarm_suspend_timer();
-            M.host_up = true;
-            if (M.state == ST_GREETER) {
-                M.next_ask_ms = 0; /* 立刻问，不等节流 */
-                try_ask();
+            disarm_loss_timer();
+            /* 主动切换功能也会重新枚举，本次插入只询问一次。 */
+            if (!M.connected) {
+                M.connected = true;
+                M.last_frame = -1;
+                M.next_frame_ms = 0;
+                M.ask_requested = true;
+                M.next_ask_ms = 0;
+                if (M.current == USB_FUNC_GREETER && choice_available(M.preferred))
+                    apply_choice(M.preferred);
             }
-            /* ST_ASKING: 枚举抖动（reset 后重新 ENABLE），会话继续挂着
-             * ST_SNOOZE: 用户这次插入已拒绝过，不再弹 */
             break;
         case UF_EVT_DISABLE:
-            /* bus reset 也会发 DISABLE 且随后紧跟 ENABLE，不据此回退/撤弹窗 */
-            M.suspended = false;
-            disarm_suspend_timer();
-            M.host_up = false;
-            break;
         case UF_EVT_SUSPEND:
-            M.suspended = true;
-            arm_suspend_timer();
+            /* 总线重置和短挂起也会触发这些事件，等重新 ENABLE / RESUME。 */
+            arm_loss_timer();
             break;
         case UF_EVT_RESUME:
-            M.suspended = false;
-            disarm_suspend_timer();
+            disarm_loss_timer();
             break;
         case UF_EVT_FATAL:
             log_error("evt: FATAL from %s, back to greeter", usb_func_table[m->id]->name);
@@ -252,28 +314,32 @@ static void on_func_event(const evt_msg_t *m) {
     }
 }
 
-static void on_suspend_timeout(void) {
-    if (!M.suspended) return;
-    log_info("suspend persisted %ums, treating as unplug (state=%s)",
-             M.suspend_timeout_ms, state_name(M.state));
-    M.host_up = false;
-    switch (M.state) {
-        case ST_ACTIVE:
-            switch_to(USB_FUNC_GREETER);
-            break;
-        case ST_ASKING:
-            /* 主机拔了，屏上的选择框撤掉；greeter 本来就绑着，等下次 ENABLE */
-            end_ask(true);
-            M.state = ST_GREETER;
-            break;
-        case ST_SNOOZE:
-            /* 视为拔出：解除"本次插入不再弹窗"，下次插入重新询问 */
-            M.state = ST_GREETER;
-            break;
-        default:
-            break; /* GREETER 态无事可做 */
+static void link_lost(void) {
+    disarm_loss_timer();
+    M.connected = false;
+    if (!M.ask_manual) end_ask(true);
+    if (M.current != USB_FUNC_GREETER) switch_to(USB_FUNC_GREETER);
+}
+
+static void on_loss_timeout(void) {
+    if (!M.loss_pending) return;
+    log_info("bus inactive for %ums, treating as unplug", M.suspend_timeout_ms);
+    link_lost();
+}
+
+static void check_bus_frames(int64_t now) {
+    if (!M.connected || M.current < 0 || now < M.next_frame_ms) return;
+    int frame = gadget_frame_number();
+    if (frame != M.last_frame || now - M.next_frame_ms >= USB_FRAME_MAX_GAP_MS) {
+        M.last_frame = frame;
+        M.frame_changed_ms = now;
     }
-    M.suspended = false;
+    M.next_frame_ms = now + USB_FRAME_SAMPLE_MS;
+    if (frame < 0 || now - M.frame_changed_ms < M.suspend_timeout_ms) return;
+
+    /* MUSB can leave the gadget configured until the host resets it on replug. */
+    log_info("USB frame number stalled for %ums, treating as unplug", M.suspend_timeout_ms);
+    link_lost();
 }
 
 /* ---- ctl 命令 ---- */
@@ -282,15 +348,27 @@ static void ctl_handler(void *ctx, const char *cmd, char *reply, size_t cap) {
     log_info("ctl: '%s'", cmd);
     if (strcmp(cmd, "status") == 0) {
         const char *fn = M.current >= 0 ? usb_func_table[M.current]->name : "-";
-        snprintf(reply, cap, "OK state=%s func=%s suspended=%d",
-                 state_name(M.state), fn, M.suspended ? 1 : 0);
-    } else if (strcmp(cmd, "greeter") == 0) {
+        snprintf(reply, cap, "OK state=%s func=%s suspended=%d preferred=%s",
+                 state_name(), fn, M.loss_pending ? 1 : 0,
+                 choice_available(M.preferred) ? choice_name(M.preferred) : "-");
+    } else if (strcmp(cmd, "menu") == 0 && M.current >= 0) {
+        M.ask_requested = true;
+        M.ask_manual = true;
+        M.next_ask_ms = 0;
+        snprintf(reply, cap, "OK");
+    } else if (strcmp(cmd, "menu") == 0) {
+        snprintf(reply, cap, "ERR gadget unavailable");
+    } else if (strcmp(cmd, "greeter") == 0 || strcmp(cmd, "resume") == 0) {
+        end_ask(true);
+        M.connected = false;
+        disarm_loss_timer();
         snprintf(reply, cap, switch_to(USB_FUNC_GREETER) == 0 ? "OK" : "ERR switch failed");
     } else if (strncmp(cmd, "select ", 7) == 0) {
         usb_func_id_t id;
         if (!usb_func_by_name(cmd + 7, &id)) {
             snprintf(reply, cap, "ERR unknown/uncompiled func '%s'", cmd + 7);
         } else {
+            end_ask(true);
             snprintf(reply, cap, switch_to(id) == 0 ? "OK" : "ERR switch failed");
         }
     } else if (strcmp(cmd, "none") == 0) {
@@ -298,21 +376,21 @@ static void ctl_handler(void *ctx, const char *cmd, char *reply, size_t cap) {
         stop_current();
         gadget_teardown_all();
         M.gadget_ready = false;
-        M.state = ST_NONE;
+        M.connected = false;
+        disarm_loss_timer();
         snprintf(reply, cap, "OK");
-    } else if (strcmp(cmd, "resume") == 0) {
-        snprintf(reply, cap, switch_to(USB_FUNC_GREETER) == 0 ? "OK" : "ERR switch failed");
     } else {
-        snprintf(reply, cap, "ERR usage: status|greeter|select <func>|none|resume");
+        snprintf(reply, cap, "ERR usage: status|menu|greeter|select <func>|none|resume");
     }
 }
 
 /* ---- 主循环 ---- */
 int manager_run(const manager_cfg_t *cfg) {
     M.suspend_timeout_ms = cfg->suspend_timeout_ms ? cfg->suspend_timeout_ms : 7000;
+    load_preference();
 
     if (pipe2(M.evt_pipe, O_CLOEXEC | O_NONBLOCK) != 0) return -1;
-    M.timerfd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
+    M.timerfd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
     if (M.timerfd < 0) return -1;
     M.ctl_fd = ctl_sock_open();
     if (M.ctl_fd < 0) return -1;
@@ -329,7 +407,7 @@ int manager_run(const manager_cfg_t *cfg) {
             { .fd = M.timerfd, .events = POLLIN },
         };
         /* ASKING 态 200ms 轮询 UI 结果；其余 500ms 心跳 */
-        int pr = poll(pfds, 3, M.state == ST_ASKING ? 200 : 500);
+        int pr = poll(pfds, 3, M.ask_session ? 200 : 500);
         if (pr < 0) {
             if (errno == EINTR) continue;
             log_error("manager: poll: %s", strerror(errno));
@@ -345,12 +423,12 @@ int manager_run(const manager_cfg_t *cfg) {
         if (pfds[2].revents & POLLIN) {
             uint64_t exp;
             if (read(M.timerfd, &exp, sizeof(exp)) == sizeof(exp))
-                on_suspend_timeout();
+                on_loss_timeout();
         }
-        if (M.state == ST_ASKING) {
+        check_bus_frames(now_ms());
+        if (M.ask_session) {
             on_ask_result();
-        } else if (M.state == ST_GREETER && M.host_up) {
-            /* drm 启动晚于插线（开机即插着）时的补问路径 */
+        } else if (M.ask_requested && (M.ask_manual || !M.loss_pending)) {
             try_ask();
         }
     }

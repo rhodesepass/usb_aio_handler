@@ -22,7 +22,7 @@ typedef struct {
     size_t user_id_len;
 } fido_cred_t;
 
-/* 凭据目录路径（默认 /root/.fido），可在 init 前用环境变量 FIDO_CRED_DIR 覆盖 */
+/* 凭据目录路径（默认 /root/.epass/.fido），可在 init 前用环境变量 FIDO_CRED_DIR 覆盖 */
 bool storage_init(void);
 
 bool storage_save_cred(const fido_cred_t *c);

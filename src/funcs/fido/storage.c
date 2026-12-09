@@ -9,7 +9,7 @@
 #define STORE_MAGIC 0x31444946u /* "FID1" LE */
 #define STORE_VERSION 1
 
-static char g_dir[256] = "/root/.fido";
+static char g_dir[256] = "/root/.epass/.fido";
 
 static void hex_encode(const uint8_t *in, size_t n, char *out) {
     static const char *h = "0123456789abcdef";
