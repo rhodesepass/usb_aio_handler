@@ -619,6 +619,44 @@ bool usb_responder_file_list(
     return true;
 }
 
+/* The package manager atomically switches live/ and leaves the public
+ * catalog as a fixed relative link. FILE_GET opens its target. Report the
+ * same data size to hosts deciding whether a ranged transfer is needed. */
+#ifndef EPASS_PACKAGES_RUN
+#define EPASS_PACKAGES_RUN "/run/epass-packages"
+#endif
+
+static bool stat_download(const char* path, struct stat* st) {
+    if (lstat(path, st) != 0) {
+        set_file_error("lstat", path);
+        return false;
+    }
+    if (!S_ISLNK(st->st_mode) || strcmp(path, EPASS_PACKAGES_RUN "/catalog.json") != 0) {
+        return true;
+    }
+    static const char target[] = "live/catalog.json";
+    char value[sizeof(target)];
+    ssize_t len = readlink(path, value, sizeof(value));
+    if (len < 0) {
+        set_file_error("readlink", path);
+        return false;
+    }
+    if (len != (ssize_t)sizeof(target) - 1 || memcmp(value, target, sizeof(target) - 1) != 0) {
+        return true;
+    }
+    int live = open(EPASS_PACKAGES_RUN "/live", O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_RDONLY);
+    if (live < 0) {
+        set_file_error("open live", path);
+        return false;
+    }
+    int rc = fstatat(live, "catalog.json", st, AT_SYMLINK_NOFOLLOW);
+    if (rc < 0) {
+        set_file_error("stat catalog", path);
+    }
+    close(live);
+    return rc == 0;
+}
+
 bool usb_responder_file_stat(
     const usb_responder_file_ops_t* ops, const char* relative_path, usb_responder_stat_info_t* out) {
     char path[USB_RESPONDER_PATH_MAX_LEN];
@@ -639,8 +677,7 @@ bool usb_responder_file_stat(
     if (!build_path(relative_path, path, sizeof(path), NULL)) {
         return false;
     }
-    if (lstat(path, &st) != 0) {
-        set_file_error("lstat", path);
+    if (!stat_download(path, &st)) {
         return false;
     }
 
