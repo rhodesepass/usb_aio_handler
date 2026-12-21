@@ -561,9 +561,9 @@ char * build_full_path(fs_handles_db * db,char * root_path,fs_entry * entry)
 
 	full_path = NULL;
 
-	if( !entry )
-	{
-		PRINT_ERROR("build_full_path : NULL entry !");
+    if (!entry || !root_path)
+    {
+        PRINT_ERROR("build_full_path : missing entry or storage");
 		return full_path;
 	}
 
@@ -696,7 +696,9 @@ char * build_full_path(fs_handles_db * db,char * root_path,fs_entry * entry)
 
 		free(full_path);
 
-		if( strncmp(root_path, retpath, root_path_len ) )
+		if (!retpath) return NULL;
+        if (strncmp(root_path, retpath, root_path_len) ||
+            (root_path_len > 1 && retpath[root_path_len] && retpath[root_path_len] != '/'))
 		{
 			// Different Storage root path ! System path traversal attempt ?
 			PRINT_ERROR("build_full_path : Storage root folder mismatch !");
@@ -714,7 +716,7 @@ char * build_full_path(fs_handles_db * db,char * root_path,fs_entry * entry)
 		PRINT_DEBUG("build_full_path : %s -> %s",entry->name, retpath);
 #endif
 
-	return retpath;
+	return mtp_pin_path(db->mtp_ctx, retpath);
 }
 
 int entry_open(fs_handles_db * db, fs_entry * entry, int flags, mode_t mode)

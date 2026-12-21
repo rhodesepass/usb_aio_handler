@@ -727,17 +727,16 @@ int mtp_load_config_file(mtp_ctx * context, const char * conffile)
 			if(!fgets(line,sizeof(line),f))
 				break;
 
-			if(feof(f))
-				break;
-
 			execute_line(context, line);
 		}while(1);
 
-		fclose(f);
+        if (ferror(f)) err = -1;
+        if (fclose(f)) err = -1;
 	}
 	else
 	{
-		PRINT_ERROR("Can't open %s ! Using default settings...", conffile);
+		PRINT_ERROR("Cannot open %s", conffile);
+        return -1;
 	}
 
 	PRINT_MSG("USB Device path : %s",context->usb_cfg.usb_device_path);

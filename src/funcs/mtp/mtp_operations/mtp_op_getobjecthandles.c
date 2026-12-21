@@ -28,6 +28,8 @@
 #include <inttypes.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "mtp.h"
 #include "mtp_helpers.h"
@@ -92,13 +94,19 @@ uint32_t mtp_op_GetObjectHandles(mtp_ctx * ctx,MTP_PACKET_HEADER * mtp_packet_hd
 	{
 		// root folder
 		parent_handle = 0x00000000;
-		full_path = mtp_get_storage_root(ctx,storageid);
+        const char *root = mtp_get_storage_root(ctx, storageid);
+        tmp_str = root ? mtp_pin_path(ctx, strdup(root)) : NULL;
+        full_path = tmp_str;
 		entry = get_entry_by_handle_and_storageid(ctx->fs_db, parent_handle, storageid);
 	}
 
-	nb_of_handles = 0;
+    if (!full_path) {
+        pthread_mutex_unlock(&ctx->inotify_mutex);
+        return MTP_RESPONSE_STORE_NOT_AVAILABLE;
+    }
+    nb_of_handles = 0;
 
-	if( full_path )
+    if( full_path )
 	{
 		// Count the number of files...
 		ret = -1;
@@ -115,6 +123,7 @@ uint32_t mtp_op_GetObjectHandles(mtp_ctx * ctx,MTP_PACKET_HEADER * mtp_packet_hd
 
 			pthread_mutex_unlock( &ctx->inotify_mutex );
 
+            free(tmp_str);
 			return MTP_RESPONSE_ACCESS_DENIED;
 		}
 

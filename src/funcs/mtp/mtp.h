@@ -131,6 +131,8 @@ typedef struct mtp_ctx_
 	uint32_t max_packet_size;
 
 	mtp_storage storages[MAX_STORAGE_NB];
+    int sd_fd;
+    uint64_t sd_mount, sd_inode;
 
 	int inotify_fd;
 	atomic_bool inotify_stopping;
@@ -163,6 +165,10 @@ mtp_ctx * mtp_init_responder();
 
 int  mtp_incoming_packet(mtp_ctx * ctx);
 void mtp_set_usb_handle(mtp_ctx * ctx, void * handle, uint32_t max_packet_size);
+
+int mtp_load_volumes(mtp_ctx *context);
+int mtp_storage_available(mtp_ctx *context, const char *path);
+char *mtp_pin_path(mtp_ctx *context, char *path);
 
 int mtp_load_config_file(mtp_ctx * context, const char * conffile);
 

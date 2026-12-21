@@ -64,6 +64,7 @@ mtp_ctx * mtp_init_responder()
 	if(ctx)
 	{
 		memset(ctx,0,sizeof(mtp_ctx));
+        ctx->sd_fd = -1;
 
 		ctx->usb_wr_buffer_max_size = CONFIG_MAX_TX_USB_BUFFER_SIZE;
 		ctx->wrbuffer = NULL;
@@ -147,6 +148,7 @@ void mtp_deinit_responder(mtp_ctx * ctx)
 	{
 		inotify_handler_deinit( ctx );
         if (ctx->fs_db) deinit_fs_db(ctx->fs_db);
+        if (ctx->sd_fd >= 0) close(ctx->sd_fd);
         for (int i = 0; i < MAX_STORAGE_NB; i++) {
             free(ctx->storages[i].root_path);
             free(ctx->storages[i].description);
@@ -738,7 +740,8 @@ uint32_t mtp_add_storage(mtp_ctx * ctx, char * path, char * description, int uid
 
 	PRINT_DEBUG("mtp_add_storage : %s", path );
 
-	if (mtp_get_storage_id_by_name(ctx, description) != 0xFFFFFFFF)
+	if (!mtp_storage_available(ctx, path)) return 0;
+    if (mtp_get_storage_id_by_name(ctx, description) != 0xFFFFFFFF)
 		return 0x00000000;
 
 	i = 0;
@@ -909,7 +912,8 @@ char * mtp_get_storage_root(mtp_ctx * ctx, uint32_t storage_id)
 						__func__,
 						storage_id,
 						ctx->storages[i].root_path );
-				return ctx->storages[i].root_path;
+				return mtp_storage_available(ctx, ctx->storages[i].root_path) ?
+                    ctx->storages[i].root_path : NULL;
 			}
 		}
 		i++;
@@ -961,7 +965,8 @@ uint32_t mtp_get_storage_flags(mtp_ctx * ctx, uint32_t storage_id)
 						__func__,
 						storage_id,
 						ctx->storages[i].flags );
-				return ctx->storages[i].flags;
+				return mtp_storage_available(ctx, ctx->storages[i].root_path) ?
+                    ctx->storages[i].flags : 0xFFFFFFFF;
 			}
 		}
 		i++;

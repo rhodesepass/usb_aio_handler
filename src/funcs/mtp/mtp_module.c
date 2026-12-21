@@ -8,7 +8,6 @@
 #include "mtp.h"
 #include "usb_gadget.h"
 #include "usb_gadget_fct.h"
-#include "default_cfg.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -78,7 +77,10 @@ static void *mtp_thread(void *arg) {
     int failed = 1;
     mtp_context = mtp_init_responder();
     if (mtp_context) {
-        mtp_load_config_file(mtp_context, UMTPR_CONF_FILE);
+        if (mtp_load_volumes(mtp_context) || shutdown_requested) {
+            log_error("mtp: storage configuration unavailable");
+            goto cleanup;
+        }
         /* 断开后的重连由 manager 状态机负责（回 greeter 重选），这里跑一轮就退 */
         mtp_context->usb_cfg.loop_on_disconnect = 0;
 
@@ -95,6 +97,7 @@ static void *mtp_thread(void *arg) {
             log_error("mtp: init_usb_mtp_gadget failed");
         }
 
+cleanup:
         mtp_deinit_responder(mtp_context);
         mtp_context = NULL;
     } else {
@@ -136,16 +139,7 @@ static int reap_mtp(bool wait) {
 static void mtp_stop(void);
 
 static int mtp_pre_start(void) {
-    if (reap_mtp(false)) return -1;
-    /* 复刻 usbctl mtp_start 的 conf 选择：按 /sd 真实挂载状态选 conf，
-     * 不再看 /tmp/sd_mounted 标志文件 */
-    const char *src = aio_sd_mounted()
-        ? "/etc/umtprd/umtprd_sd.conf" : "/etc/umtprd/umtprd_nosd.conf";
-    char cmd[128];
-    snprintf(cmd, sizeof(cmd), "cp %s /etc/umtprd/umtprd.conf", src);
-    if (system(cmd) != 0)
-        log_info("mtp: conf copy failed (%s), using existing umtprd.conf", src);
-    return 0;
+    return reap_mtp(false);
 }
 
 static int mtp_start(uf_event_sink_t *sink) {
