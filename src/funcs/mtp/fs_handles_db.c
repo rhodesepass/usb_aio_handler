@@ -265,7 +265,8 @@ void deinit_fs_db(fs_handles_db * fsh)
 			}
 		}
 
-		entry_close(fsh, fsh->entry_list);
+        for (fs_entry *entry = fsh->entry_list; entry; entry = entry->next)
+            entry_close(fsh, entry);
 
 		// Free pool memory
 		fs_entry_pool_block *current = fsh->pool_head;

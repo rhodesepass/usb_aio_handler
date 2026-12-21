@@ -1,10 +1,10 @@
 /* 替代 umtprd.c：main/check_running/msgqueue 全部去掉（内核无 mqueue），
  * 定义 usb_gadget.c/inotify.c 引用的全局符号，并接入 usb_aio_handler 模块接口。 */
+#include "buildconf.h"
 #include "mtp_module.h"
 #include "aio_log.h"
 #include "aio_util.h"
 
-#include "buildconf.h"
 #include "mtp.h"
 #include "usb_gadget.h"
 #include "usb_gadget_fct.h"
@@ -23,12 +23,13 @@
 #include <unistd.h>
 
 mtp_ctx * mtp_context;
-volatile sig_atomic_t shutdown_requested = 0;
+atomic_bool shutdown_requested = 0;
 
 static struct {
     pthread_t thread;
     bool running;
-    uf_event_sink_t *sink;
+    uf_event_sink_t sink; /* Manager reuses its own sink for the next function. */
+    bool initialized;
     sem_t ready;      /* 描述符写完后 post，start() 据此才返回，避免过早 bind UDC */
     bool ready_posted;
     sem_t done;       /* ep0 线程退出前 post，stop() 据此做带超时的回收 */
@@ -55,8 +56,8 @@ void mtp_module_bus_event(int evt) {
     static const usb_func_event_t map[] = {
         UF_EVT_ENABLE, UF_EVT_DISABLE, UF_EVT_SUSPEND, UF_EVT_RESUME,
     };
-    if (evt >= 0 && evt <= 3 && MT.sink)
-        MT.sink->emit(MT.sink, map[evt]);
+    if (evt >= 0 && evt <= 3 && !shutdown_requested && MT.sink.emit)
+        MT.sink.emit(&MT.sink, map[evt]);
 }
 
 int mtp_module_create_io_thread(pthread_t * t, void * arg) {
@@ -83,20 +84,17 @@ static void *mtp_thread(void *arg) {
 
         usb_gadget * usb_ctx = init_usb_mtp_gadget(mtp_context);
         /* init_usb_mtp_gadget 内部已把描述符写入 ep0，此刻 ffs 就绪，放行 start() */
+        MT.initialized = usb_ctx != NULL;
         mark_ready();
         if (usb_ctx) {
             mtp_set_usb_handle(mtp_context, usb_ctx, mtp_context->usb_cfg.usb_max_packet_size);
-            handle_ffs_ep0(usb_ctx);
+            if (!shutdown_requested) handle_ffs_ep0(usb_ctx);
             deinit_usb_mtp_gadget(usb_ctx);
             failed = 0;
         } else {
             log_error("mtp: init_usb_mtp_gadget failed");
         }
 
-        if (mtp_context->fs_db) {
-            deinit_fs_db(mtp_context->fs_db);
-            mtp_context->fs_db = 0;
-        }
         mtp_deinit_responder(mtp_context);
         mtp_context = NULL;
     } else {
@@ -104,16 +102,41 @@ static void *mtp_thread(void *arg) {
     }
     mark_ready(); /* 任何早退路径也要放行 start()，别让它干等超时 */
 
-    if (!shutdown_requested && MT.sink) {
+    if (MT.initialized && !shutdown_requested && MT.sink.emit) {
         /* 正常结束（host 40s 未枚举 select 超时）或出错：都交给 manager 回 greeter */
         log_info("mtp: session ended (failed=%d)", failed);
-        MT.sink->emit(MT.sink, UF_EVT_FATAL);
+        MT.sink.emit(&MT.sink, UF_EVT_FATAL);
     }
     sem_post(&MT.done);
     return NULL;
 }
 
+/* Only the manager changes running and reaps workers. The legacy responder
+ * uses one global context, so a timed out worker must keep ownership until
+ * it has stopped every callback and signalled done. */
+static int reap_mtp(bool wait) {
+    if (!MT.running) return 0;
+    struct timespec ts;
+    if (wait) {
+        if (clock_gettime(CLOCK_REALTIME, &ts)) return -1;
+        ts.tv_sec += 6;
+    }
+    int rc;
+    do {
+        rc = wait ? sem_timedwait(&MT.done, &ts) : sem_trywait(&MT.done);
+    } while (rc && errno == EINTR);
+    if (rc) return -1;
+    if (pthread_join(MT.thread, NULL)) return -1;
+    sem_destroy(&MT.done);
+    sem_destroy(&MT.ready);
+    MT.running = false;
+    return 0;
+}
+
+static void mtp_stop(void);
+
 static int mtp_pre_start(void) {
+    if (reap_mtp(false)) return -1;
     /* 复刻 usbctl mtp_start 的 conf 选择：按 /sd 真实挂载状态选 conf，
      * 不再看 /tmp/sd_mounted 标志文件 */
     const char *src = aio_sd_mounted()
@@ -126,15 +149,23 @@ static int mtp_pre_start(void) {
 }
 
 static int mtp_start(uf_event_sink_t *sink) {
+    if (reap_mtp(false)) {
+        log_error("mtp: previous session still stopping");
+        return -1;
+    }
     struct sigaction sa = { 0 };
     sa.sa_handler = sigusr1_noop;
-    sigaction(SIGUSR1, &sa, NULL); /* pthread_kill 打断阻塞 I/O 用，不能缺省杀进程 */
+    if (sigaction(SIGUSR1, &sa, NULL)) return -1; /* pthread_kill 打断阻塞 I/O 用，不能缺省杀进程 */
 
-    MT.sink = sink;
+    MT.sink = *sink;
+    MT.initialized = false;
     shutdown_requested = 0;
     MT.ready_posted = false;
-    sem_init(&MT.ready, 0, 0);
-    sem_init(&MT.done, 0, 0);
+    if (sem_init(&MT.ready, 0, 0)) return -1;
+    if (sem_init(&MT.done, 0, 0)) {
+        sem_destroy(&MT.ready);
+        return -1;
+    }
     if (aio_thread_create(&MT.thread, mtp_thread, NULL, 64 * 1024) != 0) {
         sem_destroy(&MT.ready);
         sem_destroy(&MT.done);
@@ -143,40 +174,27 @@ static int mtp_start(uf_event_sink_t *sink) {
     MT.running = true;
     /* 等描述符写完（最多 3s，umtprd 初始化含 fs_db 扫描比 epass 慢）再返回，manager 才能 bind UDC */
     struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += 3;
-    if (sem_timedwait(&MT.ready, &ts) != 0)
-        log_error("mtp: descriptor-ready wait timed out");
-    sem_destroy(&MT.ready);
+    int rc = clock_gettime(CLOCK_REALTIME, &ts);
+    if (!rc) {
+        ts.tv_sec += 3;
+        do {
+            rc = sem_timedwait(&MT.ready, &ts);
+        } while (rc && errno == EINTR);
+    }
+    if (rc || !MT.initialized) {
+        log_error("mtp: descriptors unavailable");
+        mtp_stop();
+        return -1;
+    }
     return 0;
 }
 
 static void mtp_stop(void) {
     if (!MT.running) return;
     shutdown_requested = 1;
-    /* 戳一下，打断可能阻塞在 ep 读写上的 I/O。但不能只靠这一发：信号若赶在
-     * ep0 线程进入 select 之前送达，就被 no-op handler 吃掉了 —— 真正保底的是
-     * handle_ffs_ep0 里 1s 的 select 超时。 */
     pthread_kill(MT.thread, SIGUSR1);
-
-    /* 带超时地回收：stop() 是 manager 主循环同步调用的，在这儿无限期 join
-     * 等于把整个状态机(切换 + ctl socket)一起赔进去。 */
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += 6;
-    int rc;
-    while ((rc = sem_timedwait(&MT.done, &ts)) != 0 && errno == EINTR)
-        ;
-    if (rc != 0) {
-        /* 宁可泄漏一个线程，也不能让 manager 死掉：至少 USB 还能切回 greeter */
-        log_error("mtp: ep0 线程 6s 未退出，detach 放弃回收");
-        pthread_detach(MT.thread);
-    } else {
-        pthread_join(MT.thread, NULL);
-        sem_destroy(&MT.done);
-    }
-    MT.running = false;
-    MT.sink = NULL;
+    if (reap_mtp(true))
+        log_error("mtp: shutdown incomplete, deferring the next MTP session");
 }
 
 const usb_func_ops_t mtp_ops = {

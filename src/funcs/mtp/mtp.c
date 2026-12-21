@@ -100,7 +100,6 @@ mtp_ctx * mtp_init_responder()
 		if( pthread_mutex_init (&ctx->inotify_mutex, &ctx->inotify_mutex_attr ) )
 			goto init_error;
 
-		inotify_handler_init( ctx );
 		/* msgqueue_handler_init 已移除：本机内核无 mqueue 支持 */
 
 		// Cancel request mutex
@@ -113,6 +112,7 @@ mtp_ctx * mtp_init_responder()
 		if( pthread_mutex_init (&ctx->cancel_mutex, &ctx->cancel_mutex_attr ) )
 			goto init_error;
 
+		inotify_handler_init( ctx );
 		PRINT_DEBUG("init_mtp_responder : Ok !");
 
 		return ctx;
@@ -146,6 +146,11 @@ void mtp_deinit_responder(mtp_ctx * ctx)
 	if( ctx )
 	{
 		inotify_handler_deinit( ctx );
+        if (ctx->fs_db) deinit_fs_db(ctx->fs_db);
+        for (int i = 0; i < MAX_STORAGE_NB; i++) {
+            free(ctx->storages[i].root_path);
+            free(ctx->storages[i].description);
+        }
 
 		if(ctx->wrbuffer)
 			free(ctx->wrbuffer);

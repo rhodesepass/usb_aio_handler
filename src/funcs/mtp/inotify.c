@@ -32,7 +32,8 @@
 #include <sys/inotify.h>
 #include <sys/prctl.h>
 #include <unistd.h>
-#include <signal.h>
+#include <poll.h>
+#include <errno.h>
 
 #include "mtp.h"
 #include "mtp_helpers.h"
@@ -92,11 +93,6 @@ static int get_file_info(mtp_ctx * ctx, const struct inotify_event *event, fs_en
 	return 0;
 }
 
-static void *inotify_gotsig(int sig, siginfo_t *info, void *ucontext)
-{
-	return NULL;
-}
-
 static void* inotify_thread(void* arg)
 {
 	mtp_ctx * ctx;
@@ -111,24 +107,19 @@ static void* inotify_thread(void* arg)
 	uint32_t handle[3];
 	char inotify_buffer[INOTIFY_RD_BUF_SIZE] __attribute__ ((aligned(__alignof__(struct inotify_event))));
 	const struct inotify_event *event;
-	struct sigaction sa;
+
 
 	prctl(PR_SET_NAME, (unsigned long) __func__);
 
 	ctx = (mtp_ctx *)arg;
 
-	sa.sa_handler = NULL;
-	sa.sa_sigaction =  (void *)inotify_gotsig;
-	sa.sa_flags = SA_SIGINFO;
-	sigemptyset(&sa.sa_mask);
-
-	if (sigaction(SIGUSR1, &sa, NULL) < 0)
-	{
-		return (void *)-1;
-	}
-
-	for (;;)
-	{
+    /* A stop signal can arrive before read(). Bound idle waits even then. */
+    struct pollfd notify = { .fd = ctx->inotify_fd, .events = POLLIN };
+    while (!ctx->inotify_stopping)
+    {
+        int ready = poll(&notify, 1, 250);
+        if (ready == 0 || (ready < 0 && errno == EINTR)) continue;
+        if (ready < 0 || !(notify.revents & POLLIN) || ctx->inotify_stopping) break;
 		memset(inotify_buffer,0,sizeof(inotify_buffer));
 
 		length = read(ctx->inotify_fd, inotify_buffer, sizeof(inotify_buffer));
@@ -339,14 +330,20 @@ int inotify_handler_init( mtp_ctx * ctx )
 {
 	if( ctx )
 	{
-		ctx->inotify_fd = inotify_init1(0x00);
+		atomic_init(&ctx->inotify_stopping, 0);
+        ctx->inotify_fd = inotify_init1(IN_CLOEXEC);
+        if (ctx->inotify_fd < 0) return 0;
 
 		PRINT_DEBUG("init_inotify_handler : inotify_fd = %d", ctx->inotify_fd);
 
 		{
 			/* 小栈：musl 默认 128KB/线程，见内存预算 */
 			extern int mtp_module_create_inotify_thread(pthread_t * t, void *(*fn)(void *), void * arg);
-			mtp_module_create_inotify_thread(&ctx->inotify_thread, inotify_thread, ctx);
+			if (mtp_module_create_inotify_thread(&ctx->inotify_thread, inotify_thread, ctx)) {
+                close(ctx->inotify_fd);
+                ctx->inotify_fd = -1;
+                return 0;
+            }
 		}
 
 		return 1;
@@ -363,7 +360,7 @@ int inotify_handler_deinit( mtp_ctx * ctx )
 	{
 		if( ctx->inotify_fd != -1 )
 		{
-			pthread_kill( ctx->inotify_thread, SIGUSR1);
+			ctx->inotify_stopping = 1;
 			pthread_join( ctx->inotify_thread, &ret);
 			close( ctx->inotify_fd );
 			ctx->inotify_fd = -1;

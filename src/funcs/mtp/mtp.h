@@ -27,8 +27,9 @@
 #define _INC_MTP_H_
 
 #include <signal.h>
+#include <stdatomic.h>
 
-extern volatile sig_atomic_t shutdown_requested;
+extern atomic_bool shutdown_requested;
 
 #define MAX_STORAGE_NB 16
 #define MAX_CFG_STRING_SIZE 512
@@ -132,6 +133,7 @@ typedef struct mtp_ctx_
 	mtp_storage storages[MAX_STORAGE_NB];
 
 	int inotify_fd;
+	atomic_bool inotify_stopping;
 	pthread_t inotify_thread;
 	pthread_mutexattr_t inotify_mutex_attr;
 	pthread_mutex_t inotify_mutex;

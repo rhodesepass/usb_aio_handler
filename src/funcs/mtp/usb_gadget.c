@@ -52,6 +52,7 @@
 #include "fs_handles_db.h"
 #include "mtp.h"
 #include "mtp_constant.h"
+#include "inotify.h"
 
 #include "usbstring.h"
 #include "usb_gadget.h"
@@ -767,7 +768,7 @@ int handle_ffs_ep0(usb_gadget * ctx)
 		 * 而那时 manager 已经解绑 UDC，ep0 再不会产生任何事件 —— select 永不
 		 * 返回，mtp_stop 的 pthread_join 跟着永久阻塞，manager 主循环(切换 +
 		 * ctl socket)整个死掉，主机侧表现为 USB 设备彻底消失。 */
-		timeout.tv_sec = enum_window ? enum_window : 1;
+		timeout.tv_sec = 1;
 		timeout.tv_usec = 0;
 		ret = select(ctx->usb_device+1, &read_set, NULL, NULL, &timeout);
 
@@ -784,7 +785,7 @@ int handle_ffs_ep0(usb_gadget * ctx)
 		if( ret == 0 )
 		{
 			/* 运行期的空转：唯一目的就是回到 while 去看 shutdown_requested */
-			if( !enum_window )
+			if( !enum_window || --enum_window )
 				continue;
 
 			if( ctx->wait_connection )
@@ -1210,6 +1211,9 @@ void deinit_usb_mtp_gadget(usb_gadget * usbctx)
 			pthread_join(usbctx->thread, NULL);
 			usbctx->thread_not_started = 1;
 		}
+
+        /* The watcher also uses usbctx and the handle database. */
+        inotify_handler_deinit(mtp_context);
 
 		if(usbctx->usb_config)
 		{
