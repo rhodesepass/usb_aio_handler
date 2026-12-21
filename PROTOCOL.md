@@ -105,36 +105,32 @@ repeat count times:
 ## 5.1 握手
 
 1) Host -> `HELLO`  
-2) Device -> `STATUS`（`service=usb_responder`, `version=1`）
+2) Device -> `STATUS`（`service=usb_responder`, `version=1`）。支持带偏移上传时另有 `file_put=offset-sha256`。帧头版本不变。
 
 ## 5.2 上传文件
 
-1) `FILE_PUT_BEGIN`，KV: `path=<relative_path>`，可选 `desire_storage=nand|sd`、`perm=<octal>`  
-2) 多次 `FILE_PUT_CHUNK`，payload 为文件分片  
-   - 若分片前 4 字节是 transfer_id（小端），设备会优先使用它；否则使用帧头 `request_id`。  
-3) `FILE_PUT_END`（可选 4 字节 transfer_id）  
-4) 每步成功返回 `STATUS`，失败返回 `ERROR`
+### 带偏移上传
 
-设备端行为：
-- 上传先写入 `*.part` 临时文件；
-- `FILE_PUT_END` 成功后 `rename` 到最终文件，避免半文件污染。
-- 若 `FILE_PUT_BEGIN` 带 `perm`，在 `rename` 成功后对最终文件执行 `chmod`；`chmod` 失败则删除已落盘文件并返回 `ERROR`。
+双方均支持 `offset-sha256` 时使用以下四种消息。每次发送使用独立的帧头 `request_id`，按同一编号等待 `STATUS` 或 `ERROR` 后再发送下一帧。
 
-**上传会话（session）生命周期**——新写客户端必看：
+| 消息 | 载荷和应答 |
+| --- | --- |
+| 40 `PUT_BEGIN_V2` | KV 包含 `path`，可选 `desire_storage` 和 `perm`。以本帧编号作为传输编号，成功时从应答 KV 的 `token` 读取 16 位十六进制非零会话标识 |
+| 41 `PUT_CHUNK_V2` | 传输编号 u32、会话标识 u64、文件偏移 u64、非空数据。数字按小端序发送 |
+| 42 `PUT_END_V2` | 传输编号 u32、会话标识 u64、总长度 u64、完整文件 SHA-256 的 32 字节原始摘要。长度或摘要不符时丢弃暂存 |
+| 43 `PUT_CANCEL_V2` | 传输编号 u32、会话标识 u64。取消未完成的上传 |
 
-- 设备端最多同时持有 **16 个**上传 session（`USB_RESPONDER_MAX_UPLOAD_SESSIONS`）。
-  `FILE_PUT_BEGIN` 时无空闲槽返回 `ERROR: no free upload session`。
-- session 以 transfer_id 标识（`FILE_PUT_CHUNK`/`FILE_PUT_END` 前 4 字节，缺省用帧头
-  `request_id`）。对**同一** transfer_id 重发 `FILE_PUT_BEGIN`，设备会先丢弃旧 session
-  再开新的——中断后原样重传整个上传是安全的。
-- **失败即销毁 session（关键）**：任何 `FILE_PUT_CHUNK` 写盘失败、或 `FILE_PUT_END`
-  的 `fclose`/`rename`/`chmod` 失败，设备端都会立即 `fclose` + `unlink` 掉 `.part`
-  并释放该 session。因此客户端**一旦收到 CHUNK/END 的 `ERROR`，绝不能再对同一
-  transfer_id 续发 CHUNK 或 END**（那只会得到 `ERROR: upload session not found`），
-  应视为整个上传失败，需要时从 `FILE_PUT_BEGIN` 重来。
-- `pyhost` 的 `file_put` 逐个 chunk 发一帧、等一帧应答，天然在第一个 `ERROR` 处停下
-  抛出；其他客户端若把多个 chunk 流水发出而不逐帧核对应答，会在 session 已销毁后
-  继续灌数据，全部报错。
+偏移从零开始，按实际数据长度累加。仅在上一块的偏移、长度和摘要均相同时重复确认，不追加数据。相邻两块可以内容相同。更早的分块、跳跃偏移、内容冲突或过期会话均返回错误。pyhost 在发送完整分块但没有收到任何确认字节时，最多重发该块一次，首次等待最多 60 秒。发送失败、收到半帧、校验失败或结束应答丢失均不自动重发。结束应答丢失时先核对成品。
+
+### 兼容顺序上传
+
+旧设备或旧客户端使用 10、11、12。BEGIN 的 KV 与上面相同，CHUNK 的载荷为小端 u32 传输编号和数据，END 的载荷为该编号。设备会顺序追加每一块，无法区分重发与相邻的相同内容。中断后重新开始整份上传，切勿单独重发分块。
+
+### 暂存与清理
+
+- 最多同时上传 16 份文件。使用相同编号重新 BEGIN 会丢弃原会话。不同编号不能同时写入同一目标。
+- 服务在目标目录独占创建 `.epass-usb-*`，先检查写入、权限、同步和关闭结果，再改名发布。写入或收尾失败时清理当前暂存，保留原目标。
+- 每个会话独立计时。300 秒未继续上传时，即使其他传输仍在进行或连接停在半帧，服务也会回收该会话。处理 DISABLE 或 UNBIND 时清理全部未完成的上传。
 
 **存储空间预留**：为避免把设备写满到 0 字节（会连日志/元数据都写不进），上传时设备端
 为目标文件系统保留 **5 MiB** 空闲。检查发生在 `FILE_PUT_BEGIN`（开局就不足即拒）和上传

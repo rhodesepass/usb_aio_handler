@@ -30,6 +30,10 @@ typedef enum usb_responder_msg_type {
     USB_RESPONDER_MSG_OPERATOR_THUMBNAIL = 32,
     USB_RESPONDER_MSG_OPERATOR_MANAGE = 33,
     USB_RESPONDER_MSG_PACKAGE_MANAGE = 34,
+    USB_RESPONDER_MSG_PUT_BEGIN_V2 = 40,
+    USB_RESPONDER_MSG_PUT_CHUNK_V2 = 41,
+    USB_RESPONDER_MSG_PUT_END_V2 = 42,
+    USB_RESPONDER_MSG_PUT_CANCEL_V2 = 43,
 } usb_responder_msg_type_t;
 
 typedef struct usb_responder_frame_header {

@@ -1,0 +1,256 @@
+"""Run the production Python uploader against the C responder over pipes."""
+import hashlib
+import os
+from pathlib import Path
+import shlex
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "pyhost"))
+import client
+import protocol as p
+
+
+class PipeClient(client.UsbResponderClient):
+    wMaxPacketSize = 512
+
+    def __init__(self, server):
+        self.server = server
+        self._req = 0
+        self._timeout = 5000
+        self._rxbuf = bytearray()
+        self._ep_in = self._ep_out = self
+        self._device_sends_zlp = False
+        self.sent = []
+        self.drop = set()
+        self.chunks = 0
+        self.late = False
+
+    def read(self, size, timeout):
+        data = os.read(self.server.stdout.fileno(), size)
+        if not data:
+            raise EOFError("server exited")
+        return data
+
+    def write(self, data, timeout):
+        return os.write(self.server.stdin.fileno(), data)
+
+    def _send_frame(self, typ, payload=b"", req_id=None):
+        self.sent.append(typ)
+        return super()._send_frame(typ, payload, req_id)
+
+    def _recv_frame(self, timeout_ms=None):
+        if self.sent[-1] in (p.MSG_PUT_CHUNK_V2, p.MSG_FILE_PUT_CHUNK):
+            self.chunks += 1
+            if self.chunks in self.drop:
+                if not self.late:
+                    super()._recv_frame(timeout_ms)
+                raise client.usb.core.USBTimeoutError("lost ACK")
+        return super()._recv_frame(timeout_ms)
+
+    def request(self, typ, payload, rid=None):
+        return self._expect_kv(self._send_frame(typ, payload, rid))
+
+
+class UploadTest(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        self.dest = self.root / "target"
+        self.dest.write_bytes(b"OLD")
+        self.args = p.encode_kv([("path", str(self.dest)), ("perm", "0600")])
+        self.server = subprocess.Popen(shlex.split(os.environ["USB_TEST_SERVER"]),
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.c = PipeClient(self.server)
+        self.addCleanup(self.finish)
+
+    def finish(self):
+        self.server.stdin.close()
+        try:
+            self.assertEqual(self.server.wait(5), 0)
+        finally:
+            self.server.stdout.close()
+            if self.server.poll() is None:
+                self.server.kill()
+                self.server.wait()
+        self.assertFalse(list(self.root.glob(".epass-usb-*")))
+
+    def begin(self, rid=1111, args=None):
+        value = self.c.request(40, args or self.args, rid)
+        return struct.pack("<IQ", rid, int(value["token"], 16))
+
+    def chunk(self, key, offset, data):
+        self.c.request(41, key + struct.pack("<Q", offset) + data)
+
+    def end(self, key, data, length=None):
+        length = len(data) if length is None else length
+        self.c.request(42, key + struct.pack("<Q", length) + hashlib.sha256(data).digest())
+
+    def test_same_chunk_and_identical_neighbors(self):
+        piece = bytes(range(251)) * 16 + b"x" * 105
+        self.assertEqual(len(piece), 4121)
+        for count in (1, 2):
+            key = self.begin()
+            for index in range(count):
+                for _ in range(2):
+                    self.chunk(key, index * len(piece), piece)
+            self.end(key, piece * count)
+            self.assertEqual(self.dest.read_bytes(), piece * count)
+            self.assertEqual(self.dest.stat().st_mode & 0o777, 0o600)
+
+    def test_stale_and_conflicting_frames(self):
+        old, key = self.begin(), self.begin()
+        self.assertNotEqual(key, old)
+        self.chunk(key, 0, b"data")
+        for bad in (old, key[:4] + bytes(8), key[:4] + key[4:7]):
+            for typ, suffix in ((41, bytes(8) + b"xx"), (42, bytes(40)), (43, b"")):
+                with self.assertRaises(RuntimeError):
+                    self.c.request(typ, bad + suffix)
+        for offset, data in ((0, b"oops"), (0, b"dat"), (1, b"ata"), (5, b"x"), (4, b"")):
+            with self.assertRaises(RuntimeError):
+                self.chunk(key, offset, data)
+        for typ, data in ((11, b"legacy"), (12, b"")):
+            with self.assertRaises(RuntimeError):
+                self.c.request(typ, key[:4] + data)
+        self.chunk(key, 4, b"ok")
+        with self.assertRaises(RuntimeError):
+            self.chunk(key, 0, b"data")
+        self.end(key, b"dataok")
+        self.assertEqual(self.dest.read_bytes(), b"dataok")
+
+    def test_corrupt_length_and_hash(self):
+        for length, data in ((2, b"abc"), (3, b"bad")):
+            key = self.begin()
+            self.chunk(key, 0, b"abc")
+            with self.assertRaisesRegex(RuntimeError, "digest"):
+                self.end(key, data, length)
+            self.assertEqual(self.dest.read_bytes(), b"OLD")
+            self.assertFalse(list(self.root.glob(".epass-usb-*")))
+        self.end(self.begin(), b"")
+        self.assertEqual(self.dest.read_bytes(), b"")
+
+    def test_interleaved_targets_cancel(self):
+        a = self.begin()
+        self.chunk(a, 0, b"a")
+        with self.assertRaisesRegex(RuntimeError, "busy"):
+            self.begin(9)
+        other = self.root / "other"
+        b = self.begin(9, p.encode_kv([("path", str(other))]))
+        self.chunk(b, 0, b"b")
+        self.c.request(43, a)
+        self.assertEqual(self.dest.read_bytes(), b"OLD")
+        self.end(b, b"b")
+        self.assertEqual(other.read_bytes(), b"b")
+        self.end(self.begin(9), b"")
+
+    def test_client_first_and_middle_ack(self):
+        src = self.root / "src"
+        data = os.urandom(2**20 + 123)
+        src.write_bytes(data)
+        for late in (False, True):
+            self.c.drop = {1, 4}
+            self.c.chunks = 0
+            self.c.late = late
+            progress = []
+            self.c.file_put(src, str(self.dest), chunk_size=32768, progress=progress.append)
+            self.assertEqual(sum(progress), len(data))
+            self.assertEqual(self.dest.read_bytes(), data)
+            self.assertEqual(self.c.sent.count(41), len(progress) + 2)
+            self.c.sent.clear()
+
+    def test_no_blind_retry(self):
+        src = self.root / "src"
+        src.write_bytes(b"new")
+        self.c.drop = {1, 2}
+        with self.assertRaises(client.usb.core.USBTimeoutError):
+            self.c.file_put(src, str(self.dest))
+        self.assertEqual(self.c.sent.count(41), 2)
+        self.assertEqual(self.dest.read_bytes(), b"OLD")
+
+    def test_timeout_budget_and_partial_reply(self):
+        src = self.root / "src"
+        src.write_bytes(b"payload")
+        self.c._timeout = 300_000
+        read = self.c.read
+
+        def split_ack(size, timeout):
+            if self.c.sent[-1] == p.MSG_PUT_CHUNK_V2:
+                self.assertEqual(timeout, 60_000)
+                if self.c._rxbuf:
+                    raise client.usb.core.USBTimeoutError("partial ACK")
+                return read(8, timeout)
+            self.assertEqual(timeout, 300_000)
+            return read(size, timeout)
+
+        self.c.read = split_ack
+        with self.assertRaises(client.usb.core.USBTimeoutError):
+            self.c.file_put(src, str(self.dest))
+        self.assertEqual(self.c.sent, [p.MSG_HELLO, p.MSG_PUT_BEGIN_V2, p.MSG_PUT_CHUNK_V2])
+        self.assertEqual(self.dest.read_bytes(), b"OLD")
+
+    def test_old_device(self):
+        src = self.root / "src"
+        src.write_bytes(b"abab")
+        self.c.hello = lambda: {"version": "1"}
+        self.c.file_put(src, str(self.dest), chunk_size=2)
+        self.assertEqual(self.dest.read_bytes(), b"abab")
+        self.assertEqual(self.c.sent, [10, 11, 11, 12])
+        self.c.drop = {3}
+        with self.assertRaises(client.usb.core.USBTimeoutError):
+            self.c.file_put(src, str(self.dest))
+        self.assertEqual(self.c.sent[-2:], [10, 11])
+
+    @unittest.skipUnless("UPLOAD_IDLE_SECONDS" in os.environ, "set matching server expiry")
+    def test_idle_during_other_traffic(self):
+        delay = float(os.environ["UPLOAD_IDLE_SECONDS"])
+        key = self.begin()
+        self.chunk(key, 0, b"a")
+        path, = self.root.glob(".epass-usb-*")
+        active = self.begin(8, p.encode_kv([("path", str(self.root / "live"))]))
+        for offset in range(4):
+            time.sleep(delay * .32)
+            self.chunk(active, offset, b"b")
+        self.assertFalse(path.exists())
+        self.end(active, b"bbbb")
+        with self.assertRaises(RuntimeError):
+            self.chunk(key, 1, b"c")
+
+    @unittest.skipUnless("UPLOAD_IDLE_SECONDS" in os.environ, "set matching server expiry")
+    def test_idle_incomplete_frame(self):
+        delay = float(os.environ["UPLOAD_IDLE_SECONDS"])
+        self.begin(9)
+        path, = self.root.glob(".epass-usb-*")
+        self.c.write(p.Frame(type=41, request_id=9, payload=bytes(32)).encode()[:16], 0)
+        time.sleep(delay * 1.2)
+        self.assertFalse(path.exists())
+        self.assertEqual(self.dest.read_bytes(), b"OLD")
+
+    @unittest.skipUnless("UPLOAD_IDLE_SECONDS" in os.environ, "set matching server expiry")
+    def test_idle_connection(self):
+        delay = float(os.environ["UPLOAD_IDLE_SECONDS"])
+        key = self.begin()
+        self.chunk(key, 0, b"unpublished")
+        path, = self.root.glob(".epass-usb-*")
+        started = time.monotonic()
+        time.sleep(delay * .9)
+        self.assertTrue(path.exists())
+        while path.exists() and time.monotonic() - started < delay + 2:
+            time.sleep(.05)
+        self.assertFalse(path.exists())
+        print(f"idle cleanup after {time.monotonic() - started:.2f}s, connection open")
+        self.assertEqual(self.dest.read_bytes(), b"OLD")
+        with self.assertRaises(RuntimeError):
+            self.end(key, b"unpublished")
+        fresh = self.begin()
+        self.chunk(fresh, 0, b"retry")
+        self.end(fresh, b"retry")
+        self.assertEqual(self.dest.read_bytes(), b"retry")
+
+
+if __name__ == "__main__":
+    unittest.main()

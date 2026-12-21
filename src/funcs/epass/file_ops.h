@@ -6,9 +6,14 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/types.h>
+#include <pthread.h>
+#include "../fido/third_party/sha256.h"
 
 #define USB_RESPONDER_MAX_UPLOAD_SESSIONS 16u
 #define USB_RESPONDER_PATH_MAX_LEN 4096u
+#ifndef USB_RESPONDER_UPLOAD_IDLE_MS
+#define USB_RESPONDER_UPLOAD_IDLE_MS 300000u
+#endif
 
 typedef struct usb_responder_upload_session {
     bool used;
@@ -19,6 +24,11 @@ typedef struct usb_responder_upload_session {
     char final_path[USB_RESPONDER_PATH_MAX_LEN];
     uint64_t bytes_written;
     uint64_t synced_bytes;
+    uint64_t expires_ms;
+    uint64_t token; /* Zero for sequential uploads. */
+    sha256_ctx hash;
+    size_t last_size;
+    uint8_t last_hash[SHA256_DIGEST_SIZE];
     bool apply_perm;
     mode_t file_mode;
 } usb_responder_upload_session_t;
@@ -38,6 +48,10 @@ typedef struct usb_responder_storage_info {
 
 typedef struct usb_responder_file_ops {
     usb_responder_upload_session_t sessions[USB_RESPONDER_MAX_UPLOAD_SESSIONS];
+    pthread_mutex_t lock;
+    pthread_cond_t changed;
+    pthread_t reaper;
+    bool stopping;
 } usb_responder_file_ops_t;
 
 bool usb_responder_file_ops_init(usb_responder_file_ops_t* ops);
@@ -57,8 +71,14 @@ bool usb_responder_file_append_upload_chunk(
     usb_responder_file_ops_t* ops, uint32_t transfer_id, const uint8_t* data, size_t size);
 bool usb_responder_file_finish_upload(usb_responder_file_ops_t* ops, uint32_t transfer_id);
 bool usb_responder_file_abort_upload(usb_responder_file_ops_t* ops, uint32_t transfer_id);
-/* 悬挂的 BEGIN 会占住 session 槽位且无超时回收；主机断开(DISABLE/UNBIND)时必须
- * 全部销毁，否则 16 次中断上传后 session 表被永久打满。 */
+bool usb_responder_file_begin_checked(usb_responder_file_ops_t* ops, uint32_t id,
+    const char* path, const char* storage, const char* perm, uint64_t* token);
+bool usb_responder_file_append_checked(usb_responder_file_ops_t* ops, uint32_t id,
+    uint64_t token, uint64_t offset, const uint8_t* data, size_t size);
+bool usb_responder_file_finish_checked(usb_responder_file_ops_t* ops, uint32_t id,
+    uint64_t token, uint64_t size, const uint8_t* hash);
+bool usb_responder_file_cancel_checked(usb_responder_file_ops_t* ops, uint32_t id, uint64_t token);
+/* DISABLE and UNBIND release all slots immediately, even before idle expiry. */
 void usb_responder_file_abort_all_uploads(usb_responder_file_ops_t* ops);
 
 /* 打开待下发的文件并返回大小；内容由调用方分块流式读走，用完自行 fclose。 */

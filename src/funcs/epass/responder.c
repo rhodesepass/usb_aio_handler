@@ -54,6 +54,10 @@ static uint32_t read_le32(const uint8_t* p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+static uint64_t read_le64(const uint8_t* p) {
+    return read_le32(p) | ((uint64_t)read_le32(p + 4) << 32);
+}
+
 static uint16_t read_le16(const uint8_t* p) {
     return (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
 }
@@ -72,6 +76,14 @@ static const char* msg_type_name(uint16_t type) {
         return "FILE_PUT_CHUNK";
     case USB_RESPONDER_MSG_FILE_PUT_END:
         return "FILE_PUT_END";
+    case USB_RESPONDER_MSG_PUT_BEGIN_V2:
+        return "PUT_BEGIN_V2";
+    case USB_RESPONDER_MSG_PUT_CHUNK_V2:
+        return "PUT_CHUNK_V2";
+    case USB_RESPONDER_MSG_PUT_END_V2:
+        return "PUT_END_V2";
+    case USB_RESPONDER_MSG_PUT_CANCEL_V2:
+        return "PUT_CANCEL_V2";
     case USB_RESPONDER_MSG_FILE_GET:
         return "FILE_GET";
     case USB_RESPONDER_MSG_FILE_LIST:
@@ -473,6 +485,9 @@ static bool handle_file_put_begin(responder_runtime_t* rt, const usb_responder_f
     const char* desire_storage = NULL;
     const char* perm = NULL;
     usb_responder_kv_t status[2];
+    const bool checked = in->header.type == USB_RESPONDER_MSG_PUT_BEGIN_V2;
+    uint64_t token = 0;
+    char token_hex[17];
 
     if (!usb_responder_protocol_decode_kv(in->payload, in->header.payload_len, kvs, USB_RESPONDER_MAX_KV, &kv_count)) {
         return send_error(rt, in->header.request_id, "invalid kv payload");
@@ -484,7 +499,8 @@ static bool handle_file_put_begin(responder_runtime_t* rt, const usb_responder_f
         usb_responder_protocol_kv_free(kvs, kv_count);
         return send_error(rt, in->header.request_id, "missing path");
     }
-    if (!usb_responder_file_begin_upload(&rt->files, in->header.request_id, path, desire_storage, perm)) {
+    if (!usb_responder_file_begin_checked(&rt->files, in->header.request_id, path,
+                                          desire_storage, perm, checked ? &token : NULL)) {
         usb_responder_protocol_kv_free(kvs, kv_count);
         return send_last_error(rt, in->header.request_id, "begin upload failed");
     }
@@ -494,7 +510,35 @@ static bool handle_file_put_begin(responder_runtime_t* rt, const usb_responder_f
     status[0].value = "ok";
     status[1].key = "transfer_id";
     status[1].value = "request_id";
+    if (checked) {
+        snprintf(token_hex, sizeof(token_hex), "%016llx", (unsigned long long)token);
+        status[1] = (usb_responder_kv_t){"token", token_hex};
+    }
     return send_kv_response(rt, USB_RESPONDER_MSG_STATUS, in->header.request_id, status, 2);
+}
+
+static bool handle_checked_upload(responder_runtime_t *rt, const usb_responder_frame_t *in) {
+    uint32_t request = in->header.request_id;
+    const uint8_t *p = in->payload;
+    size_t len = in->header.payload_len;
+    if (len < 12 || !read_le64(p + 4))
+        return send_error(rt, request, "invalid upload token");
+    uint32_t id = read_le32(p);
+    uint64_t token = read_le64(p + 4);
+    bool ok;
+    if (in->header.type == USB_RESPONDER_MSG_PUT_CHUNK_V2 && len > 20) {
+        ok = usb_responder_file_append_checked(&rt->files, id, token, read_le64(p + 12),
+                                                p + 20, len - 20);
+    } else if (in->header.type == USB_RESPONDER_MSG_PUT_END_V2 && len == 20 + SHA256_DIGEST_SIZE) {
+        ok = usb_responder_file_finish_checked(&rt->files, id, token, read_le64(p + 12), p + 20);
+    } else if (in->header.type == USB_RESPONDER_MSG_PUT_CANCEL_V2 && len == 12) {
+        ok = usb_responder_file_cancel_checked(&rt->files, id, token);
+    } else {
+        return send_error(rt, request, "invalid upload payload");
+    }
+    if (!ok) return send_last_error(rt, request, "upload failed");
+    usb_responder_kv_t status = {"status", "ok"};
+    return send_kv_response(rt, USB_RESPONDER_MSG_STATUS, request, &status, 1);
 }
 
 static bool handle_file_put_chunk(responder_runtime_t* rt, const usb_responder_frame_t* in) {
@@ -1046,7 +1090,7 @@ static bool handle_command_exec(responder_runtime_t* rt, const usb_responder_fra
 }
 
 static bool handle_frame(responder_runtime_t* rt, const usb_responder_frame_t* in) {
-    usb_responder_kv_t hello[2];
+    usb_responder_kv_t hello[3];
 
     switch ((usb_responder_msg_type_t)in->header.type) {
     case USB_RESPONDER_MSG_HELLO:
@@ -1054,7 +1098,8 @@ static bool handle_frame(responder_runtime_t* rt, const usb_responder_frame_t* i
         hello[0].value = "usb_responder";
         hello[1].key = "version";
         hello[1].value = "1";
-        return send_kv_response(rt, USB_RESPONDER_MSG_STATUS, in->header.request_id, hello, 2);
+        hello[2] = (usb_responder_kv_t){"file_put", "offset-sha256"};
+        return send_kv_response(rt, USB_RESPONDER_MSG_STATUS, in->header.request_id, hello, 3);
 #ifdef EPASS_OPERATOR_CATALOG
     case USB_RESPONDER_MSG_OPERATOR_CATALOG:
     case USB_RESPONDER_MSG_OPERATOR_THUMBNAIL:
@@ -1062,8 +1107,13 @@ static bool handle_frame(responder_runtime_t* rt, const usb_responder_frame_t* i
     case USB_RESPONDER_MSG_OPERATOR_MANAGE:
         return send_operator_path(rt, in);
 #endif
+    case USB_RESPONDER_MSG_PUT_BEGIN_V2:
     case USB_RESPONDER_MSG_FILE_PUT_BEGIN:
         return handle_file_put_begin(rt, in);
+    case USB_RESPONDER_MSG_PUT_CHUNK_V2:
+    case USB_RESPONDER_MSG_PUT_END_V2:
+    case USB_RESPONDER_MSG_PUT_CANCEL_V2:
+        return handle_checked_upload(rt, in);
     case USB_RESPONDER_MSG_FILE_PUT_CHUNK:
         return handle_file_put_chunk(rt, in);
     case USB_RESPONDER_MSG_FILE_PUT_END:

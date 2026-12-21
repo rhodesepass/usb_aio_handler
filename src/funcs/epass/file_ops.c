@@ -228,13 +228,26 @@ static usb_responder_upload_session_t* alloc_session(usb_responder_file_ops_t* o
     return NULL;
 }
 
+static void *reap_uploads(void *arg);
+
 bool usb_responder_file_ops_init(usb_responder_file_ops_t* ops) {
     if (!ops) {
         usb_responder_set_last_error("invalid file ops");
         return false;
     }
     memset(ops, 0, sizeof(*ops));
-    return true;
+    pthread_condattr_t attr;
+    if (pthread_condattr_init(&attr)) return false;
+    int rc = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    if (!rc) rc = pthread_cond_init(&ops->changed, &attr);
+    pthread_condattr_destroy(&attr);
+    if (rc) return false;
+    if (!pthread_mutex_init(&ops->lock, NULL)) {
+        if (!aio_thread_create(&ops->reaper, reap_uploads, ops, 32768)) return true;
+        pthread_mutex_destroy(&ops->lock);
+    }
+    pthread_cond_destroy(&ops->changed);
+    return false;
 }
 
 bool usb_responder_storage_info_read(usb_responder_storage_info_t* out) {
@@ -266,6 +279,41 @@ static void discard_upload(usb_responder_upload_session_t *session) {
         fclose(session->fp);
     }
     memset(session, 0, sizeof(*session));
+}
+
+static uint64_t monotonic_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static uint64_t expire_uploads(usb_responder_file_ops_t *ops) {
+    uint64_t now = monotonic_ms(), next = UINT64_MAX;
+    for (size_t i = 0; i < USB_RESPONDER_MAX_UPLOAD_SESSIONS; ++i) {
+        usb_responder_upload_session_t *s = &ops->sessions[i];
+        if (!s->used) continue;
+        if (s->expires_ms <= now) discard_upload(s);
+        else if (s->expires_ms < next) next = s->expires_ms;
+    }
+    return next;
+}
+
+/* FunctionFS may block inside read() even after poll() reported readiness.
+ * Reclaim abandoned uploads independently of the arrival of the next frame. */
+static void *reap_uploads(void *arg) {
+    usb_responder_file_ops_t *ops = arg;
+    pthread_mutex_lock(&ops->lock);
+    while (!ops->stopping) {
+        uint64_t next = expire_uploads(ops);
+        if (next == UINT64_MAX) {
+            pthread_cond_wait(&ops->changed, &ops->lock);
+        } else {
+            struct timespec until = {next / 1000, (next % 1000) * 1000000};
+            pthread_cond_timedwait(&ops->changed, &ops->lock, &until);
+        }
+    }
+    pthread_mutex_unlock(&ops->lock);
+    return NULL;
 }
 
 static bool open_upload(usb_responder_upload_session_t *session) {
@@ -304,19 +352,28 @@ void usb_responder_file_abort_all_uploads(usb_responder_file_ops_t* ops) {
     if (!ops) {
         return;
     }
+    pthread_mutex_lock(&ops->lock);
     for (size_t i = 0; i < USB_RESPONDER_MAX_UPLOAD_SESSIONS; ++i) {
         if (ops->sessions[i].used) {
             discard_upload(&ops->sessions[i]);
         }
     }
-    memset(ops->sessions, 0, sizeof(ops->sessions));
+    pthread_mutex_unlock(&ops->lock);
 }
 
 void usb_responder_file_ops_shutdown(usb_responder_file_ops_t* ops) {
+    if (!ops) return;
+    pthread_mutex_lock(&ops->lock);
+    ops->stopping = true;
+    pthread_cond_signal(&ops->changed);
+    pthread_mutex_unlock(&ops->lock);
+    pthread_join(ops->reaper, NULL);
     usb_responder_file_abort_all_uploads(ops);
+    pthread_cond_destroy(&ops->changed);
+    pthread_mutex_destroy(&ops->lock);
 }
 
-bool usb_responder_file_begin_upload(
+static bool begin_upload(
     usb_responder_file_ops_t* ops,
     uint32_t transfer_id,
     const char* relative_path,
@@ -330,9 +387,8 @@ bool usb_responder_file_begin_upload(
         return false;
     }
     /* 上次上传未完成时客户端常会带着同一 transfer_id 重试 BEGIN；先清理残留会话。 */
-    if (find_session(ops, transfer_id)) {
-        usb_responder_file_abort_upload(ops, transfer_id);
-    }
+    session = find_session(ops, transfer_id);
+    if (session) discard_upload(session);
     session = alloc_session(ops);
     if (!session) {
         usb_responder_set_last_error("no free upload session");
@@ -382,19 +438,58 @@ bool usb_responder_file_begin_upload(
     session->transfer_id = transfer_id;
     session->bytes_written = 0;
     session->synced_bytes = 0;
+    session->expires_ms = monotonic_ms() + USB_RESPONDER_UPLOAD_IDLE_MS;
+    pthread_cond_signal(&ops->changed);
     return true;
 }
 
-bool usb_responder_file_append_upload_chunk(
-    usb_responder_file_ops_t* ops, uint32_t transfer_id, const uint8_t* data, size_t size) {
+bool usb_responder_file_begin_checked(usb_responder_file_ops_t *ops, uint32_t id,
+    const char *path, const char *storage, const char *perm, uint64_t *token) {
+    uint64_t nonce = 0;
+    if (!ops) return false;
+    if (token && (getrandom(&nonce, sizeof(nonce), 0) != sizeof(nonce) || !nonce)) {
+        usb_responder_set_last_error("cannot allocate upload token");
+        return false;
+    }
+    pthread_mutex_lock(&ops->lock);
+    expire_uploads(ops);
+    bool ok = begin_upload(ops, id, path, storage, perm);
+    if (ok && token) {
+        usb_responder_upload_session_t *s = find_session(ops, id);
+        *token = s->token = nonce;
+        sha256_init(&s->hash);
+    }
+    pthread_mutex_unlock(&ops->lock);
+    return ok;
+}
+
+bool usb_responder_file_begin_upload(usb_responder_file_ops_t *ops, uint32_t id,
+    const char *path, const char *storage, const char *perm) {
+    return usb_responder_file_begin_checked(ops, id, path, storage, perm, NULL);
+}
+
+static bool append_upload(usb_responder_file_ops_t* ops, uint32_t transfer_id,
+    uint64_t token, uint64_t offset, const uint8_t* data, size_t size) {
     usb_responder_upload_session_t* session = NULL;
     if (!ops || !data || size == 0) {
         usb_responder_set_last_error("invalid upload chunk");
         return false;
     }
     session = find_session(ops, transfer_id);
-    if (!session || !session->fp) {
+    if (!session || !session->fp || session->token != token) {
         usb_responder_set_last_error("upload session not found");
+        return false;
+    }
+    if (token && offset != session->bytes_written) {
+        if (size == session->last_size && offset == session->bytes_written - size) {
+            uint8_t digest[SHA256_DIGEST_SIZE];
+            sha256(data, size, digest);
+            if (!memcmp(digest, session->last_hash, sizeof(digest))) {
+                session->expires_ms = monotonic_ms() + USB_RESPONDER_UPLOAD_IDLE_MS;
+                return true;
+            }
+        }
+        usb_responder_set_last_error("upload offset or data mismatch");
         return false;
     }
     if (fwrite(data, 1, size, session->fp) != size) {
@@ -405,6 +500,11 @@ bool usb_responder_file_append_upload_chunk(
         return false;
     }
     session->bytes_written += size;
+    if (token) {
+        sha256_update(&session->hash, data, size);
+        sha256(data, size, session->last_hash);
+        session->last_size = size;
+    }
     if (session->bytes_written - session->synced_bytes >= USB_RESPONDER_UPLOAD_SYNC_INTERVAL) {
         if (!upload_pace_writeback(session)) {
             set_file_error("sync upload", session->temp_path);
@@ -419,19 +519,45 @@ bool usb_responder_file_append_upload_chunk(
             return false;
         }
     }
+    session->expires_ms = monotonic_ms() + USB_RESPONDER_UPLOAD_IDLE_MS;
     return true;
 }
 
-bool usb_responder_file_finish_upload(usb_responder_file_ops_t* ops, uint32_t transfer_id) {
+bool usb_responder_file_append_checked(usb_responder_file_ops_t *ops, uint32_t id,
+    uint64_t token, uint64_t offset, const uint8_t *data, size_t size) {
+    if (!ops) return false;
+    pthread_mutex_lock(&ops->lock);
+    expire_uploads(ops);
+    bool ok = append_upload(ops, id, token, offset, data, size);
+    pthread_mutex_unlock(&ops->lock);
+    return ok;
+}
+
+bool usb_responder_file_append_upload_chunk(usb_responder_file_ops_t *ops,
+    uint32_t id, const uint8_t *data, size_t size) {
+    return usb_responder_file_append_checked(ops, id, 0, 0, data, size);
+}
+
+static bool finish_upload(usb_responder_file_ops_t* ops, uint32_t transfer_id,
+    uint64_t token, uint64_t size, const uint8_t *hash) {
     usb_responder_upload_session_t* session = NULL;
     if (!ops) {
         usb_responder_set_last_error("invalid file ops");
         return false;
     }
     session = find_session(ops, transfer_id);
-    if (!session) {
+    if (!session || session->token != token) {
         usb_responder_set_last_error("upload session not found");
         return false;
+    }
+    if (token) {
+        uint8_t digest[SHA256_DIGEST_SIZE];
+        sha256_final(&session->hash, digest);
+        if (!hash || size != session->bytes_written || memcmp(hash, digest, sizeof(digest))) {
+            usb_responder_set_last_error("upload size or digest mismatch");
+            discard_upload(session);
+            return false;
+        }
     }
     FILE *fp = session->fp;
     /* Only publish the inode we opened. Keep a descriptor through fclose
@@ -464,17 +590,34 @@ bool usb_responder_file_finish_upload(usb_responder_file_ops_t* ops, uint32_t tr
     return true;
 }
 
-bool usb_responder_file_abort_upload(usb_responder_file_ops_t* ops, uint32_t transfer_id) {
-    usb_responder_upload_session_t* session = NULL;
-    if (!ops) {
-        return false;
-    }
-    session = find_session(ops, transfer_id);
-    if (!session) {
-        return false;
-    }
-    discard_upload(session);
-    return true;
+bool usb_responder_file_finish_checked(usb_responder_file_ops_t *ops, uint32_t id,
+    uint64_t token, uint64_t size, const uint8_t *hash) {
+    if (!ops) return false;
+    pthread_mutex_lock(&ops->lock);
+    expire_uploads(ops);
+    bool ok = finish_upload(ops, id, token, size, hash);
+    pthread_mutex_unlock(&ops->lock);
+    return ok;
+}
+
+bool usb_responder_file_finish_upload(usb_responder_file_ops_t *ops, uint32_t id) {
+    return usb_responder_file_finish_checked(ops, id, 0, 0, NULL);
+}
+
+bool usb_responder_file_cancel_checked(usb_responder_file_ops_t *ops, uint32_t id, uint64_t token) {
+    if (!ops) return false;
+    pthread_mutex_lock(&ops->lock);
+    expire_uploads(ops);
+    usb_responder_upload_session_t *s = find_session(ops, id);
+    bool ok = s && s->token == token;
+    if (ok) discard_upload(s);
+    else usb_responder_set_last_error("upload session not found");
+    pthread_mutex_unlock(&ops->lock);
+    return ok;
+}
+
+bool usb_responder_file_abort_upload(usb_responder_file_ops_t *ops, uint32_t id) {
+    return usb_responder_file_cancel_checked(ops, id, 0);
 }
 
 bool usb_responder_file_open_read(

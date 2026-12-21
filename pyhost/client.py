@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import struct
 import sys
@@ -110,18 +111,18 @@ class UsbResponderClient:
         return rid
 
 
-    def _recv_frame(self) -> P.Frame:
+    def _recv_frame(self, timeout_ms: Optional[int] = None) -> P.Frame:
         # _read_some 内部已用 wMaxPacketSize 对齐，每次读自然以 short packet
         # 或收满请求量终止，不依赖设备端 ZLP。此处只需按需补足缓冲区。
         while len(self._rxbuf) < P.HEADER_SIZE:
-            self._read_some(P.HEADER_SIZE - len(self._rxbuf))
+            self._read_some(P.HEADER_SIZE - len(self._rxbuf), timeout_ms)
         hdr = bytes(self._rxbuf[: P.HEADER_SIZE])
         _magic, _ver, _typ, _fl, _rid, plen, _crc = struct_unpack_header(hdr)
         if plen > MAX_PAYLOAD:
             raise ValueError("payload too large")
         frame_size = P.HEADER_SIZE + plen
         while len(self._rxbuf) < frame_size:
-            self._read_some(frame_size - len(self._rxbuf))
+            self._read_some(frame_size - len(self._rxbuf), timeout_ms)
         raw = bytes(self._rxbuf[:frame_size])
         del self._rxbuf[:frame_size]
         self._drain_device_zlp(frame_size)
@@ -144,7 +145,7 @@ class UsbResponderClient:
         if chunk:  # 读到的是真数据（迟到帧），不能丢
             self._rxbuf.extend(bytes(chunk))
 
-    def _read_some(self, size: int) -> None:
+    def _read_some(self, size: int, timeout_ms: Optional[int] = None) -> None:
         # 用端点 wMaxPacketSize 作为最小读取单元：
         # - 避免 read(size) 过小导致 libUSB OVERFLOW（UDC 驱动不支持拆分
         #   FunctionFS 事件到多个 URB）
@@ -153,15 +154,19 @@ class UsbResponderClient:
         # - FunctionFS 残留的 ZLP 事件（0 字节）被循环吞掉
         mps = self._ep_in.wMaxPacketSize
         while True:
-            chunk = self._ep_in.read(max(size, mps), timeout=self._timeout)
+            chunk = self._ep_in.read(max(size, mps), timeout=self._timeout if timeout_ms is None else timeout_ms)
             if chunk is None or len(chunk) == 0:
                 # ZLP 残留：忽略，继续尝试读下一笔数据
                 continue
             self._rxbuf.extend(bytes(chunk))
             return
 
-    def _expect_kv(self, req_id: int) -> Dict[str, str]:
-        fr = self._recv_frame()
+    def _expect_kv(self, req_id: int, late_id: Optional[int] = None,
+                   timeout_ms: Optional[int] = None) -> Dict[str, str]:
+        fr = self._recv_frame(timeout_ms)
+        if fr.request_id == late_id and fr.type == P.MSG_STATUS:
+            # Only the immediately preceding timed-out attempt can be late.
+            fr = self._recv_frame()
         if fr.request_id != req_id:
             raise RuntimeError(
                 f"request_id 不匹配: 期望 {req_id} 收到 {fr.request_id}")
@@ -194,13 +199,20 @@ class UsbResponderClient:
         perm: Optional[str] = None,
         progress: Optional[ProgressCB] = None,
     ) -> None:
-        rid = self._next_id()
         items: List[Tuple[str, str]] = [("path", remote_path)]
         if desire_storage:
             items.append(("desire_storage", desire_storage))
         if perm:
             items.append(("perm", perm))
         begin = P.encode_kv(items)
+        checked = self.hello().get("file_put") == "offset-sha256"
+        if not 0 < chunk_size <= MAX_PAYLOAD - (20 if checked else 4):
+            raise ValueError("无效的上传分块大小")
+        if checked:
+            return self._file_put_checked(local_path, begin, chunk_size, progress)
+
+        # Legacy devices cannot distinguish a retry from identical adjacent data.
+        rid = self._next_id()
         self._send_frame(P.MSG_FILE_PUT_BEGIN, begin, req_id=rid)
         self._expect_kv(rid)
 
@@ -218,6 +230,47 @@ class UsbResponderClient:
 
         self._send_frame(P.MSG_FILE_PUT_END, struct_pack_u32(rid), req_id=rid)
         self._expect_kv(rid)
+
+    def _file_put_checked(self, local_path: str, begin: bytes, chunk_size: int,
+                          progress: Optional[ProgressCB]) -> None:
+        with open(local_path, "rb") as source:
+            transfer = self._send_frame(P.MSG_PUT_BEGIN_V2, begin)
+            reply = self._expect_kv(transfer)
+            token = reply.get("token", "")
+            if len(token) != 16 or not int(token, 16):
+                raise RuntimeError("设备未返回有效的上传会话标识")
+            prefix = struct.pack("<IQ", transfer, int(token, 16))
+            offset = 0
+            digest = hashlib.sha256()
+            try:
+                while piece := source.read(chunk_size):
+                    payload = prefix + struct.pack("<Q", offset) + piece
+                    rid = self._send_frame(P.MSG_PUT_CHUNK_V2, payload)
+                    try:
+                        # Leave room for one retry before the 300 s upload lease.
+                        self._expect_kv(rid, timeout_ms=min(self._timeout or 60_000, 60_000))
+                    except usb.core.USBTimeoutError:
+                        # Never replay an incomplete OUT frame or splice a partial
+                        # reply into the retry. Only retry a missing chunk ACK.
+                        if self._rxbuf:
+                            raise
+                        retry = self._send_frame(P.MSG_PUT_CHUNK_V2, payload)
+                        self._expect_kv(retry, late_id=rid)
+                    digest.update(piece)
+                    offset += len(piece)
+                    if progress:
+                        progress(len(piece))
+            except usb.core.USBError:
+                raise
+            except Exception:
+                if not self._rxbuf:
+                    try:
+                        self._expect_kv(self._send_frame(P.MSG_PUT_CANCEL_V2, prefix))
+                    except (OSError, RuntimeError, ValueError):
+                        pass
+                raise
+            end = prefix + struct.pack("<Q", offset) + digest.digest()
+            self._expect_kv(self._send_frame(P.MSG_PUT_END_V2, end))
 
     def _file_get_frame(self, items: List[Tuple[str, str]]) -> bytes:
         rid = self._send_frame(P.MSG_FILE_GET, P.encode_kv(items))
