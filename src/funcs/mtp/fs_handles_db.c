@@ -327,6 +327,7 @@ fs_entry * alloc_entry(fs_handles_db * db, filefoundinfo *fileinfo, uint32_t par
 
 	entry->size = fileinfo->size;
 
+	entry->file_descriptor = -1;
 	entry->watch_descriptor = -1;
 
 	if (fileinfo->isdirectory)
@@ -373,6 +374,7 @@ fs_entry * alloc_root_entry(fs_handles_db * db, uint32_t storage_id)
 	}
 
 	entry->size = 1;
+	entry->file_descriptor = -1;
 	entry->watch_descriptor = -1;
 	entry->flags = ENTRY_IS_DIR;
 
@@ -718,7 +720,7 @@ int entry_open(fs_handles_db * db, fs_entry * entry, int flags, mode_t mode)
 {
 	char * full_path;
 
-	if (entry->file_descriptor > 0)
+	if (entry->file_descriptor >= 0)
 		return entry->file_descriptor;
 
 	full_path = build_full_path(db,mtp_get_storage_root(db->mtp_ctx, entry->storage_id), entry);
@@ -758,19 +760,19 @@ int entry_read(fs_handles_db * db, fs_entry * entry, unsigned char * buffer_out,
 	return 0;
 }
 
-void entry_close(fs_handles_db * db, fs_entry * entry)
+int entry_close(fs_handles_db * db, fs_entry * entry)
 {
-	if(!entry || !db)
-		return;
-
-	if( entry->file_descriptor != -1 )
-	{
-		if (((mtp_ctx *)db->mtp_ctx)->sync_when_close)
-			fsync(entry->file_descriptor);
-
-		close(entry->file_descriptor);
-	}
-	entry->file_descriptor = -1;
+    int rc = 0;
+    if(!entry || !db)
+        return -1;
+    if(entry->file_descriptor != -1)
+    {
+        if (((mtp_ctx *)db->mtp_ctx)->sync_when_close)
+            rc = fsync(entry->file_descriptor);
+        if (close(entry->file_descriptor)) rc = -1;
+    }
+    entry->file_descriptor = -1;
+    return rc;
 }
 
 fs_entry * get_entry_by_wd( fs_handles_db * db, int watch_descriptor, fs_entry * entry_list )

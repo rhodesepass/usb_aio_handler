@@ -121,6 +121,7 @@ typedef struct mtp_ctx_
 
 	uint32_t SendObjInfoHandle;
 	mtp_size SendObjInfoSize;
+    uint64_t send_device, send_inode;
 	mtp_offset SendObjInfoOffset;
 
 	uint32_t SetObjectPropValue_Handle;

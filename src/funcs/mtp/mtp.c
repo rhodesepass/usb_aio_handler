@@ -233,6 +233,7 @@ int parse_incoming_dataset(mtp_ctx * ctx,void * datain,int size,uint32_t * newha
 	switch( tmp_hdr->code )
 	{
 		case MTP_OPERATION_SEND_OBJECT_INFO:
+            ctx->SendObjInfoHandle = 0xFFFFFFFF;
 			objectformat = peek(dataset_ptr, 0x04, 2);     // ObjectFormat Code
 			if(objectformat==MTP_FORMAT_ASSOCIATION)
 			{
@@ -393,7 +394,7 @@ int parse_incoming_dataset(mtp_ctx * ctx,void * datain,int size,uint32_t * newha
 							if(!set_storage_giduid(ctx, storage_id))
 							{
 								file = open(tmp_path,
-										O_WRONLY | O_CREAT | O_TRUNC | O_LARGEFILE,
+										O_WRONLY | O_CREAT | O_EXCL | O_LARGEFILE,
 										S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH);
 							}
 
@@ -412,9 +413,16 @@ int parse_incoming_dataset(mtp_ctx * ctx,void * datain,int size,uint32_t * newha
 
 								return ret_code;
 							}
-							close( file );
-
-							entry = add_entry(ctx->fs_db, &tmp_file_entry, parent_handle, storage_id);
+                            struct stat created;
+                            int failed = fstat(file, &created);
+                            if (close(file) || failed) {
+                                free(parent_folder);
+                                free(tmp_path);
+                                return MTP_RESPONSE_GENERAL_ERROR;
+                            }
+                            ctx->send_device = created.st_dev;
+                            ctx->send_inode = created.st_ino;
+                            entry = add_entry(ctx->fs_db, &tmp_file_entry, parent_handle, storage_id);
 
 							free(tmp_path);
 						}
@@ -436,7 +444,7 @@ int parse_incoming_dataset(mtp_ctx * ctx,void * datain,int size,uint32_t * newha
 						if( parent_folder )
 							free(parent_folder);
 
-						ret_code = MTP_RESPONSE_OK;
+						ret_code = entry ? MTP_RESPONSE_OK : MTP_RESPONSE_GENERAL_ERROR;
 					}
 				}
 			}
@@ -447,7 +455,7 @@ int parse_incoming_dataset(mtp_ctx * ctx,void * datain,int size,uint32_t * newha
 		break;
 	}
 
-	return MTP_RESPONSE_OK;
+	return ret_code;
 }
 
 int check_and_send_USB_ZLP(mtp_ctx * ctx , int size)
