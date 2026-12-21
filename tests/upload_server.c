@@ -4,7 +4,8 @@
 
 static responder_runtime_t rt;
 
-int main(void) {
+int main(int argc, char **argv) {
+    rt.ep0_fd = argc == 2 ? atoi(argv[1]) : -1;
     rt.ep_in_fd = STDOUT_FILENO;
     rt.ep_out_fd = STDIN_FILENO;
     assert(usb_responder_file_ops_init(&rt.files));
