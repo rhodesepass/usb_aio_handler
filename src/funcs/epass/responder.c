@@ -146,6 +146,8 @@ static void close_eps(responder_runtime_t* rt) {
     }
     rt->rx_size = 0;
     rt->ep_shutdown = false;
+    /* A read error or HUP can close the endpoints before DISABLE arrives. */
+    usb_responder_file_abort_all_uploads(&rt->files);
 }
 
 static bool is_ep_shutdown_errno(int err) {
@@ -1179,7 +1181,6 @@ static bool process_ep0_events(responder_runtime_t* rt, bool* enabled, bool* sho
             }
             *enabled = false;
             close_eps(rt);
-            usb_responder_file_abort_all_uploads(&rt->files);
             if (rt->cfg.on_event) rt->cfg.on_event(rt->cfg.event_ctx, USB_RESP_EVT_DISABLE);
             break;
         case FUNCTIONFS_SUSPEND:
@@ -1284,7 +1285,7 @@ bool usb_responder_run(const usb_responder_config_t* config) {
     if (!config || !config->ffs_mount) {
         return false;
     }
-    /* rt 内嵌 files.sessions[16]（每个 3×4KB 路径）≈ 197KB，远超模块线程的
+    /* rt 内嵌 files.sessions[16]（每个 2×4KB 路径），远超模块线程的
      * 64KB 栈——放栈上会直接踩穿守护页 SIGSEGV，必须上堆。 */
     rt = calloc(1, sizeof(*rt));
     if (!rt) {

@@ -19,7 +19,8 @@ typedef struct usb_responder_upload_session {
     bool used;
     uint32_t transfer_id;
     FILE* fp;
-    char relative_path[USB_RESPONDER_PATH_MAX_LEN];
+    dev_t parent_dev;
+    ino_t parent_ino;
     char temp_path[USB_RESPONDER_PATH_MAX_LEN];
     char final_path[USB_RESPONDER_PATH_MAX_LEN];
     uint64_t bytes_written;
@@ -78,7 +79,7 @@ bool usb_responder_file_append_checked(usb_responder_file_ops_t* ops, uint32_t i
 bool usb_responder_file_finish_checked(usb_responder_file_ops_t* ops, uint32_t id,
     uint64_t token, uint64_t size, const uint8_t* hash);
 bool usb_responder_file_cancel_checked(usb_responder_file_ops_t* ops, uint32_t id, uint64_t token);
-/* DISABLE and UNBIND release all slots immediately, even before idle expiry. */
+/* Closing the data endpoints releases all slots, even before idle expiry. */
 void usb_responder_file_abort_all_uploads(usb_responder_file_ops_t* ops);
 
 /* 打开待下发的文件并返回大小；内容由调用方分块流式读走，用完自行 fclose。 */
@@ -101,11 +102,11 @@ bool usb_responder_file_stat(
     const usb_responder_file_ops_t* ops, const char* relative_path, usb_responder_stat_info_t* out);
 
 bool usb_responder_file_delete(
-    const usb_responder_file_ops_t* ops, const char* relative_path, const char* desire_storage);
+    usb_responder_file_ops_t* ops, const char* relative_path, const char* desire_storage);
 bool usb_responder_dir_mkdir(
     usb_responder_file_ops_t* ops, const char* relative_path, bool parents, const char* desire_storage);
 bool usb_responder_file_rename(
-    const usb_responder_file_ops_t* ops,
+    usb_responder_file_ops_t* ops,
     const char* from_relative,
     const char* to_relative,
     const char* desire_storage);

@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -263,13 +264,16 @@ bool usb_responder_storage_info_read(usb_responder_storage_info_t* out) {
     return true;
 }
 
+static bool same_inode(const struct stat *a, const struct stat *b) {
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
+}
+
 /* Keep the inode pinned until cleanup or publication. A path may have
  * been removed and reused, including after an SD mount change. */
 static bool owns_upload(const char *path, int fd) {
     struct stat file, current;
     return fd >= 0 && !fstat(fd, &file) && !lstat(path, &current) &&
-           S_ISREG(current.st_mode) && file.st_dev == current.st_dev &&
-           file.st_ino == current.st_ino;
+           S_ISREG(current.st_mode) && same_inode(&file, &current);
 }
 
 static void discard_upload(usb_responder_upload_session_t *session) {
@@ -316,7 +320,81 @@ static void *reap_uploads(void *arg) {
     return NULL;
 }
 
-static bool open_upload(usb_responder_upload_session_t *session) {
+/* An upload reserves directory entries, including a target that may not
+ * exist yet. Comparing whole paths misses symlinks and bind mounts. */
+static bool upload_parent(char *path, struct stat *parent) {
+    char *leaf = strrchr(path, '/') + 1;
+    char first = *leaf;
+    *leaf = '\0';
+    int rc = stat(path, parent);
+    *leaf = first;
+    if (rc) set_file_error("stat parent", path);
+    return rc == 0;
+}
+
+static bool same_upload_name(const char *path, const char *reserved) {
+    const char *a = strrchr(path, '/') + 1;
+    const char *b = strrchr(reserved, '/') + 1;
+    if (strncmp(reserved, "/sd/", 4) && strncmp(path, "/sd/", 4)) return !strcmp(a, b);
+    /* The SD volume uses VFAT. Its lookup also ignores trailing dots. */
+    size_t n = strlen(a), m = strlen(b);
+    while (n && a[n - 1] == '.') --n;
+    while (m && b[m - 1] == '.') --m;
+    return n == m && !strncasecmp(a, b, n);
+}
+
+static bool in_parent_chain(char *dir, const struct stat *entry) {
+    while (*dir) {
+        struct stat st;
+        if (!lstat(dir, &st) && same_inode(&st, entry)) return true;
+        *strrchr(dir, '/') = '\0';
+    }
+    return false;
+}
+
+/* Protect both the symlinks used to reach the staging directory and the
+ * actual directories containing it. Check before deleting any children. */
+static bool upload_ancestor(const struct stat *entry, const char *path) {
+    if (!S_ISDIR(entry->st_mode) && !S_ISLNK(entry->st_mode)) return false;
+    char dir[USB_RESPONDER_PATH_MAX_LEN];
+    size_t len = strrchr(path, '/') - path;
+    if (!len) return false;
+    memcpy(dir, path, len);
+    dir[len] = '\0';
+    char *resolved = S_ISDIR(entry->st_mode) ? realpath(dir, NULL) : NULL;
+    bool found = in_parent_chain(dir, entry) ||
+                 (S_ISDIR(entry->st_mode) && (!resolved || in_parent_chain(resolved, entry)));
+    free(resolved);
+    return found;
+}
+
+static bool upload_path_busy(const usb_responder_file_ops_t *ops, const char *path,
+                             const struct stat *parent, bool reserving_target) {
+    struct stat entry;
+    bool existing = !lstat(path, &entry);
+    for (size_t i = 0; i < USB_RESPONDER_MAX_UPLOAD_SESSIONS; ++i) {
+        const usb_responder_upload_session_t *s = &ops->sessions[i];
+        if (!s->fp) continue;
+        if (!strcmp(path, s->final_path) || !strcmp(path, s->temp_path)) return true;
+        bool same_dir = s->parent_dev == parent->st_dev && s->parent_ino == parent->st_ino;
+        if (same_dir && (same_upload_name(path, s->final_path) ||
+                         same_upload_name(path, s->temp_path))) return true;
+        struct stat file;
+        if (existing && (upload_ancestor(&entry, s->final_path) ||
+                         (!fstat(fileno(s->fp), &file) && same_inode(&file, &entry)))) return true;
+        /* A pending replacement of a symlink also conflicts with a later
+         * upload through that link. VFAT can name an existing target via 8.3. */
+        bool check_alias = same_dir && existing && !strncmp(s->final_path, "/sd/", 4);
+        if ((reserving_target || check_alias) && !lstat(s->final_path, &file)) {
+            if (reserving_target && upload_ancestor(&file, path)) return true;
+            if (check_alias && same_inode(&file, &entry)) return true;
+        }
+    }
+    return false;
+}
+
+static bool open_upload(usb_responder_file_ops_t *ops, usb_responder_upload_session_t *session,
+                        const struct stat *parent) {
     const char *slash = strrchr(session->final_path, '/');
     size_t prefix = (size_t)(slash + 1 - session->final_path);
     if (prefix + sizeof(".epass-usb-0123456789abcdef") > sizeof(session->temp_path)) {
@@ -330,7 +408,8 @@ static bool open_upload(usb_responder_upload_session_t *session) {
             return false;
         snprintf(session->temp_path + prefix, sizeof(session->temp_path) - prefix,
                  ".epass-usb-%016llx", random);
-        if (!strcmp(session->temp_path, session->final_path)) continue;
+        if (same_upload_name(session->temp_path, session->final_path) ||
+            upload_path_busy(ops, session->temp_path, parent, false)) continue;
         int fd = open(session->temp_path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0666);
         if (fd < 0) {
             if (errno == EEXIST) continue;
@@ -408,23 +487,24 @@ static bool begin_upload(
         session->used = false;
         return false;
     }
-    if (snprintf(session->relative_path, sizeof(session->relative_path), "%s", relative_path) >=
-        (int)sizeof(session->relative_path)) {
+    if (strlen(relative_path) >= USB_RESPONDER_PATH_MAX_LEN) {
         session->used = false;
         usb_responder_set_last_error("relative path too long");
         return false;
     }
-    for (size_t i = 0; i < USB_RESPONDER_MAX_UPLOAD_SESSIONS; ++i) {
-        usb_responder_upload_session_t *other = &ops->sessions[i];
-        if (other != session && other->used &&
-            (!strcmp(session->final_path, other->final_path) ||
-             !strcmp(session->final_path, other->temp_path))) {
-            usb_responder_set_last_error("upload target busy");
-            session->used = false;
-            return false;
-        }
+    struct stat parent;
+    if (!upload_parent(session->final_path, &parent)) {
+        session->used = false;
+        return false;
     }
-    if (!open_upload(session)) {
+    if (upload_path_busy(ops, session->final_path, &parent, true)) {
+        usb_responder_set_last_error("upload target busy");
+        session->used = false;
+        return false;
+    }
+    session->parent_dev = parent.st_dev;
+    session->parent_ino = parent.st_ino;
+    if (!open_upload(ops, session, &parent)) {
         set_file_error("create upload", session->final_path);
         session->used = false;
         return false;
@@ -849,6 +929,15 @@ bool usb_responder_file_stat(
     return true;
 }
 
+/* Called under the upload lock, including both ends of a rename. */
+static bool can_mutate_path(usb_responder_file_ops_t *ops, char *path) {
+    struct stat parent;
+    if (!upload_parent(path, &parent)) return false;
+    bool busy = upload_path_busy(ops, path, &parent, false);
+    if (busy) usb_responder_set_last_error("upload target busy");
+    return !busy;
+}
+
 static bool remove_path_recursive(const char* abs_path) {
     struct stat st;
 
@@ -905,7 +994,7 @@ static bool remove_path_recursive(const char* abs_path) {
 }
 
 bool usb_responder_file_delete(
-    const usb_responder_file_ops_t* ops, const char* relative_path, const char* desire_storage) {
+    usb_responder_file_ops_t* ops, const char* relative_path, const char* desire_storage) {
     char path[USB_RESPONDER_PATH_MAX_LEN];
     usb_responder_storage_t storage = USB_RESPONDER_STORAGE_NAND;
     if (!ops || !relative_path) {
@@ -919,7 +1008,10 @@ bool usb_responder_file_delete(
         usb_responder_set_last_error("refusing to delete storage root");
         return false;
     }
-    return remove_path_recursive(path);
+    pthread_mutex_lock(&ops->lock);
+    bool ok = can_mutate_path(ops, path) && remove_path_recursive(path);
+    pthread_mutex_unlock(&ops->lock);
+    return ok;
 }
 
 bool usb_responder_dir_mkdir(
@@ -999,7 +1091,7 @@ bool usb_responder_dir_mkdir(
 }
 
 bool usb_responder_file_rename(
-    const usb_responder_file_ops_t* ops,
+    usb_responder_file_ops_t* ops,
     const char* from_relative,
     const char* to_relative,
     const char* desire_storage) {
@@ -1026,9 +1118,12 @@ bool usb_responder_file_rename(
         usb_responder_set_last_error("cross-storage rename is not supported");
         return false;
     }
-    if (rename(from_path, to_path) != 0) {
+    pthread_mutex_lock(&ops->lock);
+    bool ok = can_mutate_path(ops, from_path) && can_mutate_path(ops, to_path);
+    if (ok && rename(from_path, to_path) != 0) {
         set_file_error("rename", to_path);
-        return false;
+        ok = false;
     }
-    return true;
+    pthread_mutex_unlock(&ops->lock);
+    return ok;
 }

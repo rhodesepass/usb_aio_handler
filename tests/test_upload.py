@@ -148,6 +148,132 @@ class UploadTest(unittest.TestCase):
         self.assertEqual(other.read_bytes(), b"b")
         self.end(self.begin(9), b"")
 
+    def test_legacy_part_and_interleaved_uploads(self):
+        part = self.root / "target.part"
+        part.write_bytes(b"PRIVATE")
+        before = part.stat().st_ino
+        a, b = struct.pack("<I", 7), struct.pack("<I", 8)
+        self.c.request(p.MSG_FILE_PUT_BEGIN, self.args, 7)
+        self.assertEqual(part.read_bytes(), b"PRIVATE")
+        self.c.request(p.MSG_FILE_PUT_CHUNK, a + b"AAAA")
+        with self.assertRaisesRegex(RuntimeError, "busy"):
+            self.c.request(p.MSG_FILE_PUT_BEGIN, self.args, 8)
+        with self.assertRaises(RuntimeError):
+            self.c.request(p.MSG_FILE_PUT_CHUNK, b + b"BB")
+        self.c.request(p.MSG_FILE_PUT_END, a)
+        with self.assertRaises(RuntimeError):
+            self.c.request(p.MSG_FILE_PUT_END, b)
+        self.assertEqual(self.dest.read_bytes(), b"AAAA")
+        self.assertEqual(part.stat().st_ino, before)
+        self.assertEqual(part.read_bytes(), b"PRIVATE")
+
+    def test_aliases_of_target_and_staging(self):
+        alias = self.root / "alias"
+        alias.symlink_to(self.root, target_is_directory=True)
+        other = self.root / "other"
+        other.mkdir()
+        self.dest.unlink()
+        a = self.begin()
+        self.chunk(a, 0, b"AA")
+        stage, = self.root.glob(".epass-usb-*")
+        for name in (self.dest.name, stage.name):
+            with self.assertRaisesRegex(RuntimeError, "busy"):
+                self.begin(9, p.encode_kv([("path", str(alias / name))]))
+        same_name = other / self.dest.name
+        b = self.begin(9, p.encode_kv([("path", str(same_name))]))
+        self.chunk(b, 0, b"BB")
+        self.chunk(a, 2, b"AA")
+        self.end(a, b"AAAA")
+        self.end(b, b"BB")
+        self.assertEqual(self.dest.read_bytes(), b"AAAA")
+        self.assertEqual(same_name.read_bytes(), b"BB")
+        self.end(self.begin(9, p.encode_kv([("path", str(alias / "target"))])), b"")
+
+    def test_file_operations_during_upload(self):
+        folder = self.root / "storage" / "files"
+        folder.mkdir(parents=True)
+        alias = self.root / "links" / "alias"
+        alias.parent.mkdir()
+        alias.symlink_to(folder, target_is_directory=True)
+        dest = folder / "target"
+        dest.write_bytes(b"OLD")
+        key = self.begin(args=p.encode_kv([("path", str(alias / "target"))]))
+        self.chunk(key, 0, b"AA")
+        stage, = folder.glob(".epass-usb-*")
+        other = self.root / "other"
+        other.write_bytes(b"OTHER")
+        for path in (stage, dest, folder, alias, folder.parent, alias.parent):
+            with self.assertRaisesRegex(RuntimeError, "busy"):
+                self.c.file_rename(str(path), str(other))
+            with self.assertRaisesRegex(RuntimeError, "busy"):
+                self.c.file_rename(str(other), str(path))
+            with self.assertRaisesRegex(RuntimeError, "busy"):
+                self.c.file_delete(str(path))
+        self.assertEqual(other.read_bytes(), b"OTHER")
+        self.assertEqual(dest.read_bytes(), b"OLD")
+        unused = self.root / "unused"
+        unused.mkdir()
+        self.c.file_delete(str(unused))
+        self.c.file_rename(str(other), str(self.dest))
+        self.c.file_delete(str(self.dest))
+        self.chunk(key, 2, b"AA")
+        self.end(key, b"AAAA")
+        self.c.file_rename(str(dest), str(other))
+        self.assertEqual(other.read_bytes(), b"AAAA")
+        self.c.file_delete(str(folder))
+
+    def test_another_name_for_open_staging_file(self):
+        key = self.begin()
+        stage, = self.root.glob(".epass-usb-*")
+        link = self.root / "staging-link"
+        os.link(stage, link)
+        with self.assertRaisesRegex(RuntimeError, "busy"):
+            self.begin(9, p.encode_kv([("path", str(link))]))
+        with self.assertRaisesRegex(RuntimeError, "busy"):
+            self.c.file_rename(str(link), str(self.root / "other"))
+        link.unlink()
+        self.c.request(p.MSG_PUT_CANCEL_V2, key)
+        self.end(self.begin(9), b"")
+
+    def test_parent_link_cannot_be_replaced_by_an_upload(self):
+        folder = self.root / "files"
+        folder.mkdir()
+        link = self.root / "alias"
+        link.symlink_to(folder, target_is_directory=True)
+        parent = p.encode_kv([("path", str(link))])
+        child = p.encode_kv([("path", str(link / "target"))])
+        for first, second in ((parent, child), (child, parent)):
+            key = self.begin(7, first)
+            with self.assertRaisesRegex(RuntimeError, "busy"):
+                self.begin(8, second)
+            self.c.request(p.MSG_PUT_CANCEL_V2, key)
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(list(folder.iterdir()), [])
+
+    def test_replaced_staging_is_neither_published_nor_deleted(self):
+        for cancel in (False, True):
+            key = self.begin()
+            self.chunk(key, 0, b"upload")
+            stage, = self.root.glob(".epass-usb-*")
+            stage.unlink()
+            stage.write_bytes(b"UNRELATED")
+            if cancel:
+                self.c.request(p.MSG_PUT_CANCEL_V2, key)
+            else:
+                with self.assertRaises(RuntimeError):
+                    self.end(key, b"upload")
+            self.assertEqual(stage.read_bytes(), b"UNRELATED")
+            self.assertEqual(self.dest.read_bytes(), b"OLD")
+            stage.unlink()
+
+    def test_disconnect_with_active_uploads(self):
+        key = self.begin()
+        self.chunk(key, 0, b"pending")
+        self.c.request(p.MSG_FILE_PUT_BEGIN,
+                       p.encode_kv([("path", str(self.root / "legacy"))]), 9)
+        self.assertEqual(len(list(self.root.glob(".epass-usb-*"))), 2)
+        # Pipe EOF in finish() exercises endpoint teardown with both slots live.
+
     def test_client_first_and_middle_ack(self):
         src = self.root / "src"
         data = os.urandom(2**20 + 123)
