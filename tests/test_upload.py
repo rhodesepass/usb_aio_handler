@@ -231,6 +231,28 @@ class UploadTest(unittest.TestCase):
         self.assertEqual(other.read_bytes(), b"AAAA")
         self.c.file_delete(str(folder))
 
+    def test_mkdir_respects_unpublished_target(self):
+        dest = self.root / "new"
+        alias = self.root / "alias"
+        alias.symlink_to(self.root, target_is_directory=True)
+        args = p.encode_kv([("path", str(dest))])
+        key = self.begin(args=args)
+        self.chunk(key, 0, b"payload")
+        for path, parents in ((dest, False), (dest / "sub", True),
+                              (alias / dest.name, False)):
+            with self.assertRaisesRegex(RuntimeError, "busy"):
+                self.c.dir_mkdir(str(path), parents=parents)
+            self.assertFalse(dest.exists())
+        self.c.dir_mkdir(str(self.root), parents=True)
+        self.c.dir_mkdir(str(alias / "sibling"), parents=True)
+        self.assertTrue((self.root / "sibling").is_dir())
+        self.end(key, b"payload")
+        self.assertEqual(dest.read_bytes(), b"payload")
+        dest.unlink()
+        self.c.request(43, self.begin(args=args))
+        self.c.dir_mkdir(str(dest / "sub"), parents=True)
+        self.assertTrue((dest / "sub").is_dir())
+
     def test_another_name_for_open_staging_file(self):
         key = self.begin()
         stage, = self.root.glob(".epass-usb-*")
@@ -324,6 +346,36 @@ class UploadTest(unittest.TestCase):
             self.assertEqual(self.dest.read_bytes(), data)
             self.assertEqual(self.c.sent.count(41), len(progress) + 2)
             self.c.sent.clear()
+
+    def test_interrupt_at_progress_releases_target(self):
+        src = self.root / "src"
+        src.write_bytes(b"new")
+
+        def interrupt(count):
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.c.file_put(src, str(self.dest), progress=interrupt)
+        self.assertEqual(self.dest.read_bytes(), b"OLD")
+        self.assertEqual(self.c.sent[-1], p.MSG_PUT_CANCEL_V2)
+        self.c.file_put(src, str(self.dest))
+        self.assertEqual(self.dest.read_bytes(), b"new")
+
+    def test_interrupt_during_send_does_not_append_cancel(self):
+        src = self.root / "src"
+        src.write_bytes(b"new")
+        write = self.c.write
+
+        def interrupt(data, timeout):
+            if self.c.sent[-1] == p.MSG_PUT_CHUNK_V2:
+                raise KeyboardInterrupt
+            return write(data, timeout)
+
+        self.c.write = interrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.c.file_put(src, str(self.dest))
+        self.assertEqual(self.c.sent, [p.MSG_HELLO, p.MSG_PUT_BEGIN_V2, p.MSG_PUT_CHUNK_V2])
+        self.assertEqual(self.dest.read_bytes(), b"OLD")
 
     def test_no_blind_retry(self):
         src = self.root / "src"

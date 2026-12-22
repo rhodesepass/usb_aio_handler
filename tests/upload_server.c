@@ -14,6 +14,7 @@ int main(int argc, char **argv) {
         assert(in.header.type == USB_RESPONDER_MSG_HELLO ||
                (in.header.type >= 10 && in.header.type <= 12) ||
                in.header.type == USB_RESPONDER_MSG_FILE_DELETE ||
+               in.header.type == USB_RESPONDER_MSG_FILE_MKDIR ||
                in.header.type == USB_RESPONDER_MSG_FILE_RENAME ||
                (in.header.type >= 40 && in.header.type <= 43));
         assert(handle_frame(&rt, &in));
