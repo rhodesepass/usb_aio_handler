@@ -40,9 +40,7 @@ uint32_t mtp_op_CloseSession(mtp_ctx * ctx,MTP_PACKET_HEADER * mtp_packet_hdr, i
 	if(!ctx->fs_db)
 		return MTP_RESPONSE_SESSION_NOT_OPEN;
 
-	deinit_fs_db(ctx->fs_db);
-
-	ctx->fs_db = 0;
+	mtp_end_session(ctx);
 
 	return MTP_RESPONSE_OK;
 }

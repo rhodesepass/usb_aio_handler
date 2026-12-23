@@ -26,12 +26,14 @@
 #include "buildconf.h"
 
 #include <inttypes.h>
+#include <stdio.h>
 #include <pthread.h>
 
 #include "mtp.h"
 #include "mtp_helpers.h"
 #include "mtp_constant.h"
 #include "mtp_operations.h"
+#include "inotify.h"
 
 #include "logs_out.h"
 
@@ -54,8 +56,6 @@ uint32_t mtp_op_OpenSession(mtp_ctx * ctx,MTP_PACKET_HEADER * mtp_packet_hdr, in
 		return MTP_RESPONSE_SESSION_ALREADY_OPEN;
 	}
 
-	ctx->session_id = id;
-
 	ctx->fs_db = init_fs_db(ctx);
 	if( !ctx->fs_db )
 	{
@@ -66,15 +66,16 @@ uint32_t mtp_op_OpenSession(mtp_ctx * ctx,MTP_PACKET_HEADER * mtp_packet_hdr, in
 	i = 0;
 	while( (i < MAX_STORAGE_NB) && ctx->storages[i].root_path)
 	{
-		if( pthread_mutex_lock( &ctx->inotify_mutex ) )
+		if (!alloc_root_entry(ctx->fs_db, ctx->storages[i].storage_id)) {
+			mtp_end_session(ctx);
 			return MTP_RESPONSE_GENERAL_ERROR;
-
-		alloc_root_entry(ctx->fs_db, ctx->storages[i].storage_id);
-
-		pthread_mutex_unlock( &ctx->inotify_mutex );
-
+		}
 		i++;
 	}
+
+	ctx->session_id = id;
+	if (!ctx->no_inotify && !inotify_handler_init(ctx))
+		PRINT_WARN("Open session without file notifications");
 
 	PRINT_DEBUG("Open session - ID 0x%.8x",ctx->session_id);
 

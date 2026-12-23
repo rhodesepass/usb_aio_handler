@@ -153,8 +153,8 @@ typedef struct mtp_ctx_
 	int default_uid;
 	int default_gid;
 
-	volatile int cancel_req;
-	volatile int transferring_file_data;
+	atomic_int cancel_req;
+	atomic_int transferring_file_data;
 
 	pthread_mutexattr_t cancel_mutex_attr;
 	pthread_mutex_t cancel_mutex;
@@ -162,6 +162,8 @@ typedef struct mtp_ctx_
 }mtp_ctx;
 
 mtp_ctx * mtp_init_responder();
+void mtp_end_session(mtp_ctx *ctx);
+void mtp_join_worker(pthread_t thread);
 
 int  mtp_incoming_packet(mtp_ctx * ctx);
 void mtp_set_usb_handle(mtp_ctx * ctx, void * handle, uint32_t max_packet_size);

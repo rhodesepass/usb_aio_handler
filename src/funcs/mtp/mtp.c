@@ -113,7 +113,7 @@ mtp_ctx * mtp_init_responder()
 		if( pthread_mutex_init (&ctx->cancel_mutex, &ctx->cancel_mutex_attr ) )
 			goto init_error;
 
-		inotify_handler_init( ctx );
+		ctx->inotify_fd = -1;
 		PRINT_DEBUG("init_mtp_responder : Ok !");
 
 		return ctx;
@@ -142,12 +142,29 @@ init_error:
 	return NULL;
 }
 
+/* Only the request thread, or its owner after joining it, may end a
+ * session. Never reuse the watch queue, even for the same session ID. */
+void mtp_end_session(mtp_ctx *ctx)
+{
+	inotify_handler_deinit(ctx);
+	deinit_fs_db(ctx->fs_db);
+	ctx->fs_db = NULL;
+	ctx->session_id = 0;
+	ctx->SendObjInfoHandle = 0xFFFFFFFF;
+	ctx->SendObjInfoSize = 0;
+	ctx->SendObjInfoOffset = 0;
+	ctx->SetObjectPropValue_Handle = 0xFFFFFFFF;
+}
+
 void mtp_deinit_responder(mtp_ctx * ctx)
 {
 	if( ctx )
 	{
-		inotify_handler_deinit( ctx );
-        if (ctx->fs_db) deinit_fs_db(ctx->fs_db);
+		mtp_end_session(ctx);
+		pthread_mutex_destroy(&ctx->inotify_mutex);
+		pthread_mutexattr_destroy(&ctx->inotify_mutex_attr);
+		pthread_mutex_destroy(&ctx->cancel_mutex);
+		pthread_mutexattr_destroy(&ctx->cancel_mutex_attr);
         if (ctx->sd_fd >= 0) close(ctx->sd_fd);
         for (int i = 0; i < MAX_STORAGE_NB; i++) {
             free(ctx->storages[i].root_path);
@@ -721,7 +738,8 @@ int mtp_incoming_packet(mtp_ctx * ctx)
 	}
 	else
 	{
-		PRINT_ERROR("incoming_packet : Read Error (%d)!",size);
+		if (is_usb_up(ctx->usb_ctx))
+			PRINT_ERROR("incoming_packet : Read Error (%d)!",size);
 	}
 
 	return -1;

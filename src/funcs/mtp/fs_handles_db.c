@@ -250,6 +250,7 @@ void deinit_fs_db(fs_handles_db * fsh)
 	{
 		for (int i = 0; i < HASH_TABLE_SIZE; i++)
 		{
+			free(fsh->hash_table_by_handle[i].entries);
 			hash_node *node = &fsh->hash_table_by_name[i];
 			if (node->entries)
 			{

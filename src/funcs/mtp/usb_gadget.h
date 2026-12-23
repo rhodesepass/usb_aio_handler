@@ -29,6 +29,7 @@
 #include <linux/usb/ch9.h>
 #include <linux/usb/gadgetfs.h>
 #include <linux/usb/functionfs.h>
+#include <stdatomic.h>
 
 #include "usbstring.h"
 
@@ -172,7 +173,7 @@ typedef struct _usb_gadget
 
 	char * ep_path[3];
 
-	int stop;
+	atomic_int stop;
 
 	struct usb_string stringtab[MAX_USB_STRING];
 
