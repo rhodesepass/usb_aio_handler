@@ -154,6 +154,27 @@ static bool is_ep_shutdown_errno(int err) {
     return err == ESHUTDOWN || err == ENODEV || err == EPIPE || err == ECONNRESET;
 }
 
+static bool process_ep0_events(responder_runtime_t* rt, bool* enabled);
+
+/* A blocking FunctionFS read can sleep across reconfiguration and return
+ * the new host's first bytes. Consume pending events before joining them
+ * to a partial frame or dispatching a request against the old uploads. */
+static bool check_ep0_after_read(responder_runtime_t* rt) {
+    struct pollfd pfd = { .fd = rt->ep0_fd, .events = POLLIN };
+    bool enabled = true;
+    int pr;
+    do {
+        pr = poll(&pfd, 1, 0);
+    } while (pr < 0 && errno == EINTR);
+    if (pr < 0 || (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+        return false;
+    }
+    if (pfd.revents & POLLIN) {
+        return process_ep0_events(rt, &enabled) && enabled;
+    }
+    return true;
+}
+
 static bool rx_reserve(responder_runtime_t* rt, size_t needed) {
     uint8_t* next = NULL;
     size_t new_cap = rt->rx_cap ? rt->rx_cap : 4096u;
@@ -250,6 +271,11 @@ static bool rx_read_some(responder_runtime_t* rt) {
         free(tmp);
         return false;
     }
+    if (!check_ep0_after_read(rt)) {
+        rt->ep_shutdown = true;
+        free(tmp);
+        return false;
+    }
     if (rt->rx_size > 0) {
         struct timespec now;
         long waited_ms;
@@ -337,7 +363,7 @@ static bool read_frame_buffered(responder_runtime_t* rt, usb_responder_frame_t* 
                 break;
             }
         }
-        if (rt->rx_size < USB_RESPONDER_HEADER_SIZE) {
+        if (rt->rx_resynced || rt->rx_size < USB_RESPONDER_HEADER_SIZE) {
             continue; /* 被 stale/resync 打断，重新对帧(重置计时) */
         }
 
@@ -374,7 +400,7 @@ static bool read_frame_buffered(responder_runtime_t* rt, usb_responder_frame_t* 
                 break;
             }
         }
-        if (rt->rx_size < frame_size) {
+        if (rt->rx_resynced || rt->rx_size < frame_size) {
             continue; /* 半帧被丢，重新对帧 */
         }
 
@@ -1141,7 +1167,7 @@ static bool handle_frame(responder_runtime_t* rt, const usb_responder_frame_t* i
     }
 }
 
-static bool process_ep0_events(responder_runtime_t* rt, bool* enabled, bool* should_stop) {
+static bool process_ep0_events(responder_runtime_t* rt, bool* enabled) {
     struct usb_functionfs_event events[4];
     ssize_t n = read(rt->ep0_fd, events, sizeof(events));
     size_t count = 0;
@@ -1171,6 +1197,13 @@ static bool process_ep0_events(responder_runtime_t* rt, bool* enabled, bool* sho
             if (rt->cfg.verbose) {
                 fprintf(stderr, "ep0: ENABLE\n");
             }
+            /* f_fs may replace an unread DISABLE with ENABLE. Keep the
+             * re-enabled endpoints, but never carry over the old stream. */
+            if (*enabled) {
+                rt->rx_size = 0;
+                rt->rx_resynced = true;
+                usb_responder_file_abort_all_uploads(&rt->files);
+            }
             *enabled = true;
             if (rt->cfg.on_event) rt->cfg.on_event(rt->cfg.event_ctx, USB_RESP_EVT_ENABLE);
             break;
@@ -1195,15 +1228,13 @@ static bool process_ep0_events(responder_runtime_t* rt, bool* enabled, bool* sho
             break;
         }
     }
-    (void)should_stop;
     return true;
 }
 
 static bool handle_io_loop(responder_runtime_t* rt) {
     bool enabled = false;
-    bool should_stop = false;
 
-    while (!should_stop) {
+    for (;;) {
         struct pollfd pfds[2];
         nfds_t n = 0;
         int pr = 0;
@@ -1235,7 +1266,7 @@ static bool handle_io_loop(responder_runtime_t* rt) {
         }
 
         if (pfds[0].revents & POLLIN) {
-            if (!process_ep0_events(rt, &enabled, &should_stop)) {
+            if (!process_ep0_events(rt, &enabled)) {
                 return false;
             }
             if (enabled && rt->ep_in_fd < 0) {

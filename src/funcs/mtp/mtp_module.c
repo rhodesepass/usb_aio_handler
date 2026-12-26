@@ -70,6 +70,17 @@ int mtp_module_create_inotify_thread(pthread_t * t, void *(*fn)(void *), void * 
 
 static void sigusr1_noop(int sig) { (void)sig; }
 
+/* A single signal can arrive just before a blocking FunctionFS call.
+ * Retry the wakeup without cancelling the worker inside a database
+ * operation or closing an endpoint it may still use. */
+void mtp_join_worker(pthread_t thread)
+{
+    while (pthread_tryjoin_np(thread, NULL) == EBUSY) {
+        pthread_kill(thread, SIGUSR1);
+        usleep(10000);
+    }
+}
+
 static void *mtp_thread(void *arg) {
     (void)arg;
     prctl(PR_SET_NAME, (unsigned long)"mtp_ep0");

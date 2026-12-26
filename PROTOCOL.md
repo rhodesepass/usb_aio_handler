@@ -130,7 +130,8 @@ repeat count times:
 
 - 最多同时上传 16 份文件。使用相同编号重新 BEGIN 会丢弃原会话。不同编号可以在不同目录上传同名文件。通过符号链接或绑定挂载访问同一目录时，服务按父目录的设备号、inode 和文件名检查占用，即使目标尚未创建也会拒绝冲突。
 - 服务在目标目录独占创建 `.epass-usb-*`，保留已有的同名 `.part`。先检查写入、权限、同步和关闭结果，再改名发布。提交和清理前核对暂存文件与打开的文件描述符，路径已被替换时保留替换物。
-- 另一上传占用目标或暂存时，BEGIN 返回 `upload target busy`。通过 `FILE_DELETE` 或 `FILE_RENAME` 删除、移动或覆盖这些文件及其上级目录也会收到该错误。等待原会话完成、取消或过期后再试。此保护只覆盖本服务的文件接口，传输期间不要用外部命令改动这些路径。
+- 另一上传占用目标或暂存时，BEGIN 返回 `upload target busy`。通过 `FILE_DELETE` 或 `FILE_RENAME` 删除、移动或覆盖这些文件及其上级目录也会收到该错误。`FILE_MKDIR` 不能用新目录占用尚未发布的目标，递归创建父目录时也逐级检查。可继续使用已有父目录、创建同级目录。此保护只覆盖本服务的文件接口，传输期间不要用外部命令改动这些路径。
+- pyhost 在读取本地文件或执行进度回调时中断，会尝试发送 `PUT_CANCEL_V2`。若中断发生在分块收发途中，不追加取消帧。请重新建立连接，或等原会话过期后重传。
 - 每个会话独立计时。300 秒未继续上传时，即使其他传输仍在进行或连接停在半帧，服务也会回收该会话。因 DISABLE、UNBIND、读取失败或挂断而关闭数据端点时，立即清理全部未完成的上传。
 
 **存储空间预留**：为避免把设备写满到 0 字节（会连日志/元数据都写不进），上传时设备端
@@ -278,7 +279,7 @@ bytes[stderr_len] stderr
 | message | 触发点 | 客户端应对 |
 | --- | --- | --- |
 | `no free upload session` | `FILE_PUT_BEGIN`，16 个 session 槽用尽 | 等在途上传结束后重试 |
-| `upload target busy` | 上传、删除或改名与在途上传冲突 | 等原传输释放路径后重试，或改用其他目标 |
+| `upload target busy` | 上传、创建目录、删除或改名与在途上传冲突 | 等原传输释放路径后重试，或改用其他目标 |
 | `insufficient storage: keep 5MB free` | BEGIN 或途中，可用空间跌破 5 MiB 预留 | 当作磁盘满，清理后重传 |
 | `upload session not found` | CHUNK/END 的 transfer_id 无对应 session | 通常是上一帧已失败销毁了 session，别再续发，重新 BEGIN |
 
@@ -442,7 +443,7 @@ uv run python -m pyhost --vid 0x1d6b --pid 0x0203 get remote.bin ./out.bin
 uv run python -m pyhost --vid 0x1d6b --pid 0x0203 exec -- uname -a
 ```
 
-`cp` 是上位机层的便捷封装（批量上传、`-r` 递归目录、类 `cp` 路径语义：目标为目录时复制为 `目标/源文件名`；默认用本地文件原权限填 `FILE_PUT_BEGIN` 的 `perm`，只复制权限位不涉及 owner），协议层仍走 `FILE_PUT_BEGIN/CHUNK/END`、递归目录额外用 `FILE_MKDIR`，无新增消息类型。
+`cp` 支持批量上传和 `-r` 递归复制。目标为目录时复制到 `目标/源文件名`。默认用本地文件权限填充 `perm`，只复制权限位。每个文件按[上传协议](#52-上传文件)协商带偏移上传或兼容顺序上传，递归复制时另用 `FILE_MKDIR` 创建目录。
 
 也可以使用 `pyproject.toml` 中注册的入口：
 

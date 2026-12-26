@@ -14,7 +14,7 @@ FIDO 模式下，主机挂起 HID 时也可能停止发送 USB 帧。收到 `SUS
 
 ## 管理 APP 模式的文件上传
 
-每个上传会话独占暂存文件。另一任务尝试写同一目标、移动或删除在用的文件和目录时会收到
+每个上传会话独占暂存文件。另一任务尝试写同一目标、在目标位置创建目录、移动或删除在用的文件和目录时会收到
 `upload target busy`。等原任务结束再试。带偏移上传可以重试未收到确认的分块，旧协议中断后需重新上传整个文件。详见[上传协议](PROTOCOL.md#52-上传文件)。
 
 在装有 PyUSB 的 Linux 主机上，从本仓库根目录运行以下回归。测试用管道连接 Python 客户端和 C 服务端，使用独立的临时目录。为缩短测试时间，下面将空闲超时改为 1 秒。验证默认 300 秒时去掉 `CFLAGS` 并把 `UPLOAD_IDLE_SECONDS` 设为 `300`。
@@ -27,6 +27,22 @@ FIDO 模式下，主机挂起 HID 时也可能停止发送 USB 帧。收到 `SUS
         USB_TEST_SERVER="$test_bin" UPLOAD_IDLE_SECONDS=1 python3 tests/test_upload.py -v
 )
 ```
+
+## MTP 会话通知
+
+每次打开 MTP 会话时单独启动目录监听。关闭会话、USB 端点禁用或退出服务时，先回收监听线程和目录索引，再清除中断端点中尚未被电脑读取的通知，下一会话不会收到旧会话的目录变动；重新打开相同会话号时同样清空。
+
+运行主机端会话回归测试。测试使用真实 inotify、会话操作和关闭流程，端点由管道模拟：
+
+```sh
+(
+    test_bin=$(mktemp) || exit
+    trap 'unlink "$test_bin"' EXIT
+    sh tests/build-mtp-watch.sh "$test_bin" && "$test_bin"
+)
+```
+
+交叉测试时通过 `CC` 和 `CFLAGS` 指定工具链，并用目标机 QEMU 运行产物。
 
 ## 管理器状态机
 

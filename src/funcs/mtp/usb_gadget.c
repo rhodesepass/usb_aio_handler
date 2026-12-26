@@ -84,6 +84,10 @@ int read_usb(usb_gadget * ctx, unsigned char * buffer, int maxsize)
 {
 	int ret;
 
+	if (ctx->stop) {
+		errno = ESHUTDOWN;
+		return -1;
+	}
 	ret = -1;
 	if(ctx->ep_handles[EP_DESCRIPTOR_OUT] >= 0 && maxsize && buffer)
 	{
@@ -130,6 +134,47 @@ int write_usb(usb_gadget * ctx, int channel, unsigned char * buffer, int size)
 		}
 	}
 	return ret;
+}
+
+/* Cancelling a write can leave an unread packet in the MUSB TX FIFO.
+ * CloseSession reuses the endpoint, unlike a USB disconnect. */
+void flush_usb_events(usb_gadget *ctx)
+{
+	if (!ctx || !ctx->usb_ffs_config || ctx->stop)
+		return;
+
+	int fd = ctx->ep_handles[EP_DESCRIPTOR_INT_IN];
+	if (fd < 0)
+		return;
+
+	/* FunctionFS ioctls can wait for the next enable if the cable is
+	 * disconnected during CloseSession. Keep normal event writes unchanged. */
+	int flags = fcntl(fd, F_GETFL);
+	if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+		PRINT_WARN("Cannot prepare MTP event FIFO flush: %m");
+		return;
+	}
+	int ret;
+	do {
+		ret = ioctl(fd, FUNCTIONFS_FIFO_FLUSH, 0);
+	} while (ret < 0 && errno == EINTR);
+	if (ret < 0 && errno != EAGAIN && errno != ESHUTDOWN && errno != ENODEV)
+		PRINT_WARN("Cannot flush MTP event FIFO: %m");
+	if (fcntl(fd, F_SETFL, flags) < 0)
+		PRINT_WARN("Cannot restore MTP event endpoint flags: %m");
+}
+
+static void stop_session(usb_gadget *ctx)
+{
+	ctx->stop = 1;
+	if (!ctx->thread_not_started) {
+		mtp_context->cancel_req = 2;
+		mtp_join_worker(ctx->thread);
+		ctx->thread_not_started = 1;
+	}
+	mtp_end_session(mtp_context);
+	mtp_context->cancel_req = 0;
+	mtp_context->transferring_file_data = 0;
 }
 
 int is_usb_up(usb_gadget * ctx)
@@ -673,13 +718,7 @@ int handle_ep0(usb_gadget * ctx)
 					timeout.tv_sec = 1;
 					timeout.tv_usec = 0;
 
-					ctx->stop = 1;
-					if( !ctx->thread_not_started )
-					{
-						pthread_cancel(ctx->thread);
-						pthread_join(ctx->thread, NULL);
-						ctx->thread_not_started = 1;
-					}
+					stop_session(ctx);
 				break;
 
 				case GADGETFS_SETUP:
@@ -837,41 +876,9 @@ int handle_ffs_ep0(usb_gadget * ctx)
 				// 重连等待现在由循环顶部统一的 1s 轮询覆盖（原来这里改 timeout
 				// 是为了切到"无限等"，那正是死锁成因）。
 
-				// Stop the main rx thread.
-				ctx->stop = 1;
-				if( !ctx->thread_not_started )
-				{
-					if(mtp_context->transferring_file_data)
-					{
-						if(!pthread_mutex_lock(&mtp_context->cancel_mutex))
-						{
-							mtp_context->cancel_req = 2;
-							pthread_kill(ctx->thread, SIGUSR1);
-							pthread_mutex_unlock(&mtp_context->cancel_mutex);
-						}
-						usleep(1000);
-					}
-
-					pthread_join(ctx->thread, NULL);
-					ctx->thread_not_started = 1;
-				}
-				// But don't close the endpoints !
+				/* Keep the endpoints, but release the complete watch queue. */
+				stop_session(ctx);
 				ctx->stop = 0;
-
-				// Drop the file system db
-				if ( !pthread_mutex_lock( &mtp_context->inotify_mutex ) )
-				{
-					deinit_fs_db(mtp_context->fs_db);
-					mtp_context->fs_db = 0;
-					if ( pthread_mutex_unlock( &mtp_context->inotify_mutex ) )
-					{
-						PRINT_ERROR("handle_ffs_ep0 : Mutex unlock error !");
-					}
-				}
-				else
-				{
-					PRINT_ERROR("handle_ffs_ep0 : Mutex error !");
-				}
 				break;
 			case FUNCTIONFS_SETUP:
 				PRINT_DEBUG("EP0 FFS SETUP");
@@ -1183,7 +1190,7 @@ void deinit_usb_mtp_gadget(usb_gadget * usbctx)
 
 	if( usbctx )
 	{
-		usbctx->stop = 1;
+		stop_session(usbctx);
 
 		i = 0;
 		while( i < EP_NB_OF_DESCRIPTORS )
@@ -1203,17 +1210,6 @@ void deinit_usb_mtp_gadget(usb_gadget * usbctx)
 			close(usbctx->usb_device);
 			usbctx->usb_device = - 1;
 		}
-
-		if( !usbctx->thread_not_started )
-		{
-			PRINT_DEBUG("Stopping USB Thread...");
-			pthread_cancel (usbctx->thread);
-			pthread_join(usbctx->thread, NULL);
-			usbctx->thread_not_started = 1;
-		}
-
-        /* The watcher also uses usbctx and the handle database. */
-        inotify_handler_deinit(mtp_context);
 
 		if(usbctx->usb_config)
 		{

@@ -2,6 +2,7 @@
 import hashlib
 import os
 from pathlib import Path
+import select
 import shlex
 import struct
 import subprocess
@@ -31,6 +32,8 @@ class PipeClient(client.UsbResponderClient):
         self.late = False
 
     def read(self, size, timeout):
+        if not select.select([self.server.stdout], [], [], 5)[0]:
+            raise TimeoutError("no response from test server")
         data = os.read(self.server.stdout.fileno(), size)
         if not data:
             raise EOFError("server exited")
@@ -64,8 +67,14 @@ class UploadTest(unittest.TestCase):
         self.dest = self.root / "target"
         self.dest.write_bytes(b"OLD")
         self.args = p.encode_kv([("path", str(self.dest)), ("perm", "0600")])
-        self.server = subprocess.Popen(shlex.split(os.environ["USB_TEST_SERVER"]),
-                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        events, self.ep0 = os.pipe()
+        self.addCleanup(os.close, self.ep0)
+        try:
+            cmd = shlex.split(os.environ["USB_TEST_SERVER"]) + [str(events)]
+            self.server = subprocess.Popen(cmd, pass_fds=(events,),
+                                           stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        finally:
+            os.close(events)
         self.c = PipeClient(self.server)
         self.addCleanup(self.finish)
 
@@ -222,6 +231,28 @@ class UploadTest(unittest.TestCase):
         self.assertEqual(other.read_bytes(), b"AAAA")
         self.c.file_delete(str(folder))
 
+    def test_mkdir_respects_unpublished_target(self):
+        dest = self.root / "new"
+        alias = self.root / "alias"
+        alias.symlink_to(self.root, target_is_directory=True)
+        args = p.encode_kv([("path", str(dest))])
+        key = self.begin(args=args)
+        self.chunk(key, 0, b"payload")
+        for path, parents in ((dest, False), (dest / "sub", True),
+                              (alias / dest.name, False)):
+            with self.assertRaisesRegex(RuntimeError, "busy"):
+                self.c.dir_mkdir(str(path), parents=parents)
+            self.assertFalse(dest.exists())
+        self.c.dir_mkdir(str(self.root), parents=True)
+        self.c.dir_mkdir(str(alias / "sibling"), parents=True)
+        self.assertTrue((self.root / "sibling").is_dir())
+        self.end(key, b"payload")
+        self.assertEqual(dest.read_bytes(), b"payload")
+        dest.unlink()
+        self.c.request(43, self.begin(args=args))
+        self.c.dir_mkdir(str(dest / "sub"), parents=True)
+        self.assertTrue((dest / "sub").is_dir())
+
     def test_another_name_for_open_staging_file(self):
         key = self.begin()
         stage, = self.root.glob(".epass-usb-*")
@@ -274,6 +305,33 @@ class UploadTest(unittest.TestCase):
         self.assertEqual(len(list(self.root.glob(".epass-usb-*"))), 2)
         # Pipe EOF in finish() exercises endpoint teardown with both slots live.
 
+    def test_reenable_before_first_request(self):
+        key = self.begin()
+        self.c.request(10, p.encode_kv([("path", str(self.root / "legacy"))]), 9)
+        # Linux usb_functionfs_event: setup[8], type, padding[3].
+        event = struct.Struct("8xB3x")
+        os.write(self.ep0, event.pack(5) + event.pack(6))  # SUSPEND, RESUME
+        self.chunk(key, 0, b"a")
+        os.write(self.ep0, event.pack(2))  # ENABLE can replace a pending DISABLE.
+        with self.assertRaisesRegex(RuntimeError, "not found"):
+            self.c.request(11, struct.pack("<I", 9) + b"x")
+        with self.assertRaisesRegex(RuntimeError, "not found"):
+            self.chunk(key, 1, b"x")
+        self.assertFalse(list(self.root.glob(".epass-usb-*")))
+        self.assertEqual(self.dest.read_bytes(), b"OLD")
+        self.end(self.begin(), b"")
+
+    def test_reenable_discards_partial_payload(self):
+        # Put a partial second frame in the same pipe write, then wait for
+        # the first reply so the prefix is buffered before ENABLE arrives.
+        hello = p.Frame(type=p.MSG_HELLO, request_id=7, payload=b"").encode()
+        partial = p.Frame(type=41, request_id=8, payload=bytes(4096)).encode()[:32]
+        self.c.sent.append(p.MSG_HELLO)
+        self.c.write(hello + partial, 0)
+        self.c._expect_kv(7)
+        os.write(self.ep0, struct.pack("8xB3x", 2))
+        self.assertEqual(self.c.hello()["file_put"], "offset-sha256")
+
     def test_client_first_and_middle_ack(self):
         src = self.root / "src"
         data = os.urandom(2**20 + 123)
@@ -288,6 +346,36 @@ class UploadTest(unittest.TestCase):
             self.assertEqual(self.dest.read_bytes(), data)
             self.assertEqual(self.c.sent.count(41), len(progress) + 2)
             self.c.sent.clear()
+
+    def test_interrupt_at_progress_releases_target(self):
+        src = self.root / "src"
+        src.write_bytes(b"new")
+
+        def interrupt(count):
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.c.file_put(src, str(self.dest), progress=interrupt)
+        self.assertEqual(self.dest.read_bytes(), b"OLD")
+        self.assertEqual(self.c.sent[-1], p.MSG_PUT_CANCEL_V2)
+        self.c.file_put(src, str(self.dest))
+        self.assertEqual(self.dest.read_bytes(), b"new")
+
+    def test_interrupt_during_send_does_not_append_cancel(self):
+        src = self.root / "src"
+        src.write_bytes(b"new")
+        write = self.c.write
+
+        def interrupt(data, timeout):
+            if self.c.sent[-1] == p.MSG_PUT_CHUNK_V2:
+                raise KeyboardInterrupt
+            return write(data, timeout)
+
+        self.c.write = interrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.c.file_put(src, str(self.dest))
+        self.assertEqual(self.c.sent, [p.MSG_HELLO, p.MSG_PUT_BEGIN_V2, p.MSG_PUT_CHUNK_V2])
+        self.assertEqual(self.dest.read_bytes(), b"OLD")
 
     def test_no_blind_retry(self):
         src = self.root / "src"

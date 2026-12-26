@@ -27,6 +27,7 @@
 
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <pthread.h>
 #include <string.h>
 #include <sys/inotify.h>
@@ -50,279 +51,102 @@
  * 就 SIGSEGV。4KB 足够：内核只要求 >= 单事件大小(~272B)，事件多了分次 read。 */
 #define INOTIFY_RD_BUF_SIZE ( 4*1024 )
 
-static int get_file_info(mtp_ctx * ctx, const struct inotify_event *event, fs_entry * entry, filefoundinfo * fileinfo, int deleted)
+/* Directory handles are only valid under inotify_mutex. A watch can
+ * represent multiple exported roots, so collect all replies before doing
+ * any potentially blocking endpoint I/O. */
+static uint32_t update_entry(mtp_ctx *ctx, const struct inotify_event *event,
+                             fs_entry *parent, uint32_t code)
 {
-	char * path;
-	char * tmp_path;
-
-	if( entry && fileinfo )
-	{
-		PRINT_DEBUG( "Entry %x - %s", entry->handle, entry->name );
-
-		path = build_full_path( ctx->fs_db, mtp_get_storage_root( ctx, entry->storage_id), entry);
-		if( path )
-		{
-			tmp_path = malloc( strlen(path) + event->len + 3 );
-			if( tmp_path )
-			{
-				strcpy( tmp_path, path );
-				strcat( tmp_path, "/" );
-				strncat( tmp_path, event->name, event->len );
-
-				if( !deleted )
-				{
-					fs_entry_stat( tmp_path, fileinfo );
-				}
-				else
-				{
-					fileinfo->isdirectory = 0;
-					fileinfo->size = 0;
-
-					strncpy( fileinfo->filename, event->name, FS_HANDLE_MAX_FILENAME_SIZE );
-					fileinfo->filename[FS_HANDLE_MAX_FILENAME_SIZE] = '\0';
-				}
-
-				free( tmp_path );
-
-				return 1;
-			}
-			free( path );
-		}
+	filefoundinfo info = {0};
+	if (code == MTP_EVENT_OBJECT_ADDED) {
+		char *root = mtp_get_storage_root(ctx, parent->storage_id);
+		char *path = root ? build_full_path(ctx->fs_db, root, parent) : NULL;
+		if (!path) return 0;
+		char *file = NULL;
+		int len = asprintf(&file, "%s/%s", path, event->name);
+		free(path);
+		if (len < 0) return 0;
+		/* A create immediately followed by unlink can already be gone. */
+		int exists = fs_entry_stat(file, &info);
+		free(file);
+		if (!exists) return 0;
+	} else {
+		size_t len = strnlen(event->name, event->len);
+		if (len > FS_HANDLE_MAX_FILENAME_SIZE) return 0;
+		memcpy(info.filename, event->name, len);
+		info.filename[len] = '\0';
 	}
 
-	return 0;
+	fs_entry *entry = search_entry(ctx->fs_db, &info, parent->handle, parent->storage_id);
+	if (code == MTP_EVENT_OBJECT_ADDED) {
+		if (entry) return 0;
+		entry = add_entry(ctx->fs_db, &info, parent->handle, parent->storage_id);
+	} else if (entry && code == MTP_EVENT_OBJECT_REMOVED) {
+		entry->flags |= ENTRY_IS_DELETED;
+		if (entry->watch_descriptor != -1) {
+			inotify_handler_rmwatch(ctx, entry->watch_descriptor);
+			entry->watch_descriptor = -1;
+		}
+	}
+	return entry ? entry->handle : 0;
 }
 
-static void* inotify_thread(void* arg)
+static void *inotify_thread(void *arg)
 {
-	mtp_ctx * ctx;
-	int i, length;
-	int send_event_flag;
-	fs_entry * entry;
-	fs_entry * deleted_entry;
-	fs_entry * modified_entry;
-	fs_entry * new_entry;
-	fs_entry * old_entry;
-	filefoundinfo fileinfo;
-	uint32_t handle[3];
-	char inotify_buffer[INOTIFY_RD_BUF_SIZE] __attribute__ ((aligned(__alignof__(struct inotify_event))));
-	const struct inotify_event *event;
+	mtp_ctx *ctx = arg;
+	struct pollfd notify = { .fd = ctx->inotify_fd, .events = POLLIN };
+	char buffer[INOTIFY_RD_BUF_SIZE] __attribute__((aligned(__alignof__(struct inotify_event))));
+	uint32_t *handles = NULL;
+	size_t capacity = 0;
+	prctl(PR_SET_NAME, (unsigned long)__func__);
 
+	while (!ctx->inotify_stopping) {
+		int ready = poll(&notify, 1, 250);
+		if (!ready || (ready < 0 && errno == EINTR)) continue;
+		if (ready < 0 || !(notify.revents & POLLIN) || ctx->inotify_stopping) break;
+		ssize_t length = read(notify.fd, buffer, sizeof(buffer));
+		if (length < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+		if (length <= 0) break;
 
-	prctl(PR_SET_NAME, (unsigned long) __func__);
+		size_t i = 0;
+		while (i + sizeof(struct inotify_event) <= (size_t)length && !ctx->inotify_stopping) {
+			const struct inotify_event *event = (const void *)(buffer + i);
+			i += sizeof(*event);
+			if (event->len > (size_t)length - i) break;
+			i += event->len;
+			if (!event->len) continue;
 
-	ctx = (mtp_ctx *)arg;
+			uint32_t code;
+			if (event->mask & (IN_CREATE | IN_MOVED_TO)) code = MTP_EVENT_OBJECT_ADDED;
+			else if (event->mask & (IN_DELETE | IN_MOVED_FROM)) code = MTP_EVENT_OBJECT_REMOVED;
+			else if (event->mask & IN_MODIFY) code = MTP_EVENT_OBJECT_INFO_CHANGED;
+			else continue;
 
-    /* A stop signal can arrive before read(). Bound idle waits even then. */
-    struct pollfd notify = { .fd = ctx->inotify_fd, .events = POLLIN };
-    while (!ctx->inotify_stopping)
-    {
-        int ready = poll(&notify, 1, 250);
-        if (ready == 0 || (ready < 0 && errno == EINTR)) continue;
-        if (ready < 0 || !(notify.revents & POLLIN) || ctx->inotify_stopping) break;
-		memset(inotify_buffer,0,sizeof(inotify_buffer));
-
-		length = read(ctx->inotify_fd, inotify_buffer, sizeof(inotify_buffer));
-
-		if ( length >= 0 )
-		{
-#ifdef DEBUG
-			if(!length)
-				PRINT_DEBUG( "inotify_thread : Null sized packet ?");
-#endif
-
-			i = 0;
-			while ( i < length && i < INOTIFY_RD_BUF_SIZE )
-			{
-				event = ( struct inotify_event * ) &inotify_buffer[ i ];
-
-				// Sanity check to prevent possible buffer overrun/overflow.
-				if ( event->len && (i + (( sizeof (struct inotify_event) ) + event->len) < sizeof(inotify_buffer)) )
-				{
-					if ( ( event->mask & IN_CREATE ) || ( event->mask & IN_MOVED_TO ) )
-					{
-						entry = NULL;
-						do
-						{
-							send_event_flag = 0;
-
-							if ( pthread_mutex_lock( &ctx->inotify_mutex ) )
-							{
-								PRINT_ERROR( "inotify_thread - pthread_mutex_lock failure !");
-								return NULL;
-							}
-
-							entry = get_entry_by_wd( ctx->fs_db, event->wd, entry );
-							if ( get_file_info( ctx, event, entry, &fileinfo, 0 ) )
-							{
-								old_entry = search_entry(ctx->fs_db, &fileinfo, entry->handle, entry->storage_id);
-								if( !old_entry )
-								{
-									// If the entry is not in the db, add it and trigger an MTP_EVENT_OBJECT_ADDED event
-									new_entry = add_entry( ctx->fs_db, &fileinfo, entry->handle, entry->storage_id );
-									if( new_entry )
-									{
-										// Send an "ObjectAdded" (0x4002) MTP event message with the entry handle.
-										handle[0] = new_entry->handle;
-										send_event_flag = 1;
-
-										PRINT_DEBUG( "inotify_thread (IN_CREATE): Entry %s created (Handle 0x%.8X)", event->name, new_entry->handle );
-									}
-									else
-									{
-										PRINT_DEBUG( "inotify_thread (IN_CREATE): Entry %s creation failure !", event->name );
-									}
-								}
-								else
-								{
-									PRINT_DEBUG( "inotify_thread (IN_CREATE): Entry %s already in the db ! (Handle 0x%.8X)", event->name, old_entry->handle );
-								}
-							}
-							else
-							{
-								PRINT_DEBUG( "inotify_thread (IN_CREATE): Watch point descriptor not found in the db ! (Descriptor 0x%.8X)", event->wd );
-							}
-
-							if(entry)
-							{
-								entry = entry->next;
-							}
-
-							if ( pthread_mutex_unlock( &ctx->inotify_mutex ) )
-							{
-								PRINT_ERROR( "inotify_thread - pthread_mutex_unlock failure !");
-								return NULL;
-							}
-
-							if( send_event_flag )
-							{
-								mtp_push_event( ctx, MTP_EVENT_OBJECT_ADDED, 1, (uint32_t *)&handle );
-							}
-
-						}while(entry);
+			size_t count = 0;
+			if (pthread_mutex_lock(&ctx->inotify_mutex)) goto done;
+			for (fs_entry *entry = ctx->fs_db->entry_list; entry; entry = entry->next) {
+				if ((entry->flags & ENTRY_IS_DELETED) || entry->watch_descriptor != event->wd) continue;
+				uint32_t handle = update_entry(ctx, event, entry, code);
+				if (!handle) continue;
+				if (count == capacity) {
+					size_t n = capacity ? capacity * 2 : 4;
+					uint32_t *p = realloc(handles, n * sizeof(*p));
+					if (!p) {
+						PRINT_ERROR("Cannot buffer MTP file notification");
+						continue;
 					}
-
-					if ( event->mask & IN_MODIFY )
-					{
-						entry = NULL;
-
-						do
-						{
-							send_event_flag = 0;
-
-							if ( pthread_mutex_lock( &ctx->inotify_mutex ) )
-							{
-								PRINT_ERROR( "inotify_thread - pthread_mutex_lock failure !");
-								return NULL;
-							}
-
-							entry = get_entry_by_wd( ctx->fs_db, event->wd, entry );
-							if ( get_file_info( ctx, event, entry, &fileinfo, 1 ) )
-							{
-								modified_entry = search_entry(ctx->fs_db, &fileinfo, entry->handle, entry->storage_id);
-								if( modified_entry )
-								{
-									// Send an "ObjectInfoChanged" (0x4007) MTP event message with the entry handle.
-									handle[0] = modified_entry->handle;
-									send_event_flag = 1;
-
-									PRINT_DEBUG( "inotify_thread (IN_MODIFY): Entry %s modified (Handle 0x%.8X)", event->name, modified_entry->handle);
-								}
-							}
-							else
-							{
-								PRINT_DEBUG( "inotify_thread (IN_MODIFY): Watch point descriptor not found in the db ! (Descriptor 0x%.8X)", event->wd );
-							}
-
-							if(entry)
-							{
-								entry = entry->next;
-							}
-
-							if ( pthread_mutex_unlock( &ctx->inotify_mutex ) )
-							{
-								PRINT_ERROR( "inotify_thread - pthread_mutex_unlock failure !");
-								return NULL;
-							}
-
-							if( send_event_flag )
-							{
-								mtp_push_event( ctx, MTP_EVENT_OBJECT_INFO_CHANGED, 1, (uint32_t *)&handle );
-							}
-
-						}while(entry);
-					}
-
-					if ( ( event->mask & IN_DELETE ) || ( event->mask & IN_MOVED_FROM ) )
-					{
-						entry = NULL;
-
-						do
-						{
-							send_event_flag = 0;
-
-							if ( pthread_mutex_lock( &ctx->inotify_mutex ) )
-							{
-								PRINT_ERROR( "inotify_thread - pthread_mutex_lock failure !");
-								return NULL;
-							}
-
-							entry = get_entry_by_wd( ctx->fs_db, event->wd, entry );
-							if ( get_file_info( ctx, event, entry, &fileinfo, 1 ) )
-							{
-								deleted_entry = search_entry(ctx->fs_db, &fileinfo, entry->handle, entry->storage_id);
-								if( deleted_entry )
-								{
-									deleted_entry->flags |= ENTRY_IS_DELETED;
-									if( deleted_entry->watch_descriptor != -1 )
-									{
-										inotify_handler_rmwatch( ctx, deleted_entry->watch_descriptor );
-										deleted_entry->watch_descriptor = -1;
-									}
-
-									// Send an "ObjectRemoved" (0x4003) MTP event message with the entry handle.
-									handle[0] = deleted_entry->handle;
-									send_event_flag = 1;
-
-									PRINT_DEBUG( "inotify_thread (IN_DELETE): Entry %s deleted (Handle 0x%.8X)", event->name, deleted_entry->handle);
-								}
-							}
-							else
-							{
-								PRINT_DEBUG( "inotify_thread (IN_DELETE): Watch point descriptor not found in the db ! (Descriptor 0x%.8X)", event->wd );
-							}
-
-							if(entry)
-							{
-								entry = entry->next;
-							}
-
-							if ( pthread_mutex_unlock( &ctx->inotify_mutex ) )
-							{
-								PRINT_ERROR( "inotify_thread - pthread_mutex_unlock failure !");
-								return NULL;
-							}
-
-							if( send_event_flag )
-							{
-								mtp_push_event( ctx, MTP_EVENT_OBJECT_REMOVED, 1, (uint32_t *)&handle );
-							}
-						}while(entry);
-					}
+					handles = p;
+					capacity = n;
 				}
-
-				i +=  (( sizeof (struct inotify_event) ) + event->len);
+				handles[count++] = handle;
 			}
-		}
-		else
-		{
-			if (shutdown_requested)
-				break;
-			PRINT_DEBUG( "inotify_thread : read error %d",length );
-			return NULL;
+			pthread_mutex_unlock(&ctx->inotify_mutex);
+			for (size_t n = 0; n < count && !ctx->inotify_stopping; ++n)
+				mtp_push_event(ctx, code, 1, &handles[n]);
 		}
 	}
-
+done:
+	free(handles);
 	return NULL;
 }
 
@@ -331,7 +155,7 @@ int inotify_handler_init( mtp_ctx * ctx )
 	if( ctx )
 	{
 		atomic_init(&ctx->inotify_stopping, 0);
-        ctx->inotify_fd = inotify_init1(IN_CLOEXEC);
+        ctx->inotify_fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
         if (ctx->inotify_fd < 0) return 0;
 
 		PRINT_DEBUG("init_inotify_handler : inotify_fd = %d", ctx->inotify_fd);
@@ -354,16 +178,16 @@ int inotify_handler_init( mtp_ctx * ctx )
 
 int inotify_handler_deinit( mtp_ctx * ctx )
 {
-	void * ret;
-
 	if( ctx )
 	{
 		if( ctx->inotify_fd != -1 )
 		{
 			ctx->inotify_stopping = 1;
-			pthread_join( ctx->inotify_thread, &ret);
+			mtp_join_worker(ctx->inotify_thread);
 			close( ctx->inotify_fd );
 			ctx->inotify_fd = -1;
+			/* No more writers can queue events from the closing session. */
+			flush_usb_events(ctx->usb_ctx);
 		}
 
 		return 1;

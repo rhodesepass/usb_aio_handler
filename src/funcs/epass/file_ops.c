@@ -1014,11 +1014,25 @@ bool usb_responder_file_delete(
     return ok;
 }
 
+/* mkdir -p may traverse a directory used by an upload. Only a new
+ * directory entry can take the place reserved for an unpublished file. */
+static bool mkdir_component(usb_responder_file_ops_t *ops, char *path, bool parents) {
+    struct stat st;
+    if (parents && !stat(path, &st)) {
+        if (S_ISDIR(st.st_mode)) return true;
+        usb_responder_set_last_error("path exists and is not a directory");
+        return false;
+    }
+    if (!can_mutate_path(ops, path)) return false;
+    if (mkdir(path, 0755) == 0) return true;
+    if (parents && errno == EEXIST && !stat(path, &st) && S_ISDIR(st.st_mode)) return true;
+    set_file_error("mkdir", path);
+    return false;
+}
+
 bool usb_responder_dir_mkdir(
     usb_responder_file_ops_t* ops, const char* relative_path, bool parents, const char* desire_storage) {
     char path[USB_RESPONDER_PATH_MAX_LEN];
-    char work[USB_RESPONDER_PATH_MAX_LEN];
-    const char* r = NULL;
     usb_responder_storage_t storage = USB_RESPONDER_STORAGE_NAND;
 
     if (!ops || !relative_path) {
@@ -1028,66 +1042,21 @@ bool usb_responder_dir_mkdir(
         !path_storage_matches_desire(storage, desire_storage) || !ensure_storage_writeable(storage)) {
         return false;
     }
-    if (!parents) {
-        if (mkdir(path, 0755) != 0) {
-            set_file_error("mkdir", path);
-            return false;
-        }
-        return true;
-    }
 
-    if (snprintf(work, sizeof(work), "/") >= (int)sizeof(work)) {
-        usb_responder_set_last_error("path too long");
-        return false;
-    }
-    r = path + 1;
-    while (*r != '\0') {
-        const char* slash = NULL;
-        const char* sep = NULL;
-        size_t seglen = 0;
-        size_t wlen = 0;
-        int n = 0;
-
-        while (*r == '/') {
-            ++r;
-        }
-        if (*r == '\0') {
-            break;
-        }
-        slash = strchr(r, '/');
-        seglen = slash ? (size_t)(slash - r) : strlen(r);
-        if (seglen == 0) {
-            break;
-        }
-
-        wlen = strlen(work);
-        sep = (strcmp(work, "/") == 0) ? "" : "/";
-        n = snprintf(work + wlen, sizeof(work) - wlen, "%s%.*s", sep, (int)seglen, r);
-        if (n <= 0 || wlen + (size_t)n >= sizeof(work)) {
-            usb_responder_set_last_error("path too long");
-            return false;
-        }
-
-        if (mkdir(work, 0755) != 0) {
-            if (errno != EEXIST) {
-                set_file_error("mkdir", work);
-                return false;
-            }
-            {
-                struct stat st;
-                if (stat(work, &st) != 0) {
-                    set_file_error("stat", work);
-                    return false;
-                }
-                if (!S_ISDIR(st.st_mode)) {
-                    usb_responder_set_last_error("path exists and is not a directory");
-                    return false;
-                }
-            }
-        }
-        r = slash ? slash + 1 : "";
-    }
-    return true;
+    /* build_path already normalized separators and removed dot components. */
+    pthread_mutex_lock(&ops->lock);
+    char *part = path + 1;
+    bool ok;
+    do {
+        char *slash = parents ? strchr(part, '/') : NULL;
+        if (slash) *slash = '\0';
+        ok = mkdir_component(ops, path, parents);
+        if (!slash) break;
+        *slash = '/';
+        part = slash + 1;
+    } while (ok);
+    pthread_mutex_unlock(&ops->lock);
+    return ok;
 }
 
 bool usb_responder_file_rename(

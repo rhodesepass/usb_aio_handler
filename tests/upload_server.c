@@ -4,7 +4,8 @@
 
 static responder_runtime_t rt;
 
-int main(void) {
+int main(int argc, char **argv) {
+    rt.ep0_fd = argc == 2 ? atoi(argv[1]) : -1;
     rt.ep_in_fd = STDOUT_FILENO;
     rt.ep_out_fd = STDIN_FILENO;
     assert(usb_responder_file_ops_init(&rt.files));
@@ -13,6 +14,7 @@ int main(void) {
         assert(in.header.type == USB_RESPONDER_MSG_HELLO ||
                (in.header.type >= 10 && in.header.type <= 12) ||
                in.header.type == USB_RESPONDER_MSG_FILE_DELETE ||
+               in.header.type == USB_RESPONDER_MSG_FILE_MKDIR ||
                in.header.type == USB_RESPONDER_MSG_FILE_RENAME ||
                (in.header.type >= 40 && in.header.type <= 43));
         assert(handle_frame(&rt, &in));

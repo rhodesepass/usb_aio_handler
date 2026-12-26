@@ -242,9 +242,11 @@ class UsbResponderClient:
             prefix = struct.pack("<IQ", transfer, int(token, 16))
             offset = 0
             digest = hashlib.sha256()
+            at_boundary = True
             try:
                 while piece := source.read(chunk_size):
                     payload = prefix + struct.pack("<Q", offset) + piece
+                    at_boundary = False
                     rid = self._send_frame(P.MSG_PUT_CHUNK_V2, payload)
                     try:
                         # Leave room for one retry before the 300 s upload lease.
@@ -256,14 +258,16 @@ class UsbResponderClient:
                             raise
                         retry = self._send_frame(P.MSG_PUT_CHUNK_V2, payload)
                         self._expect_kv(retry, late_id=rid)
+                    at_boundary = True
                     digest.update(piece)
                     offset += len(piece)
                     if progress:
                         progress(len(piece))
             except usb.core.USBError:
                 raise
-            except Exception:
-                if not self._rxbuf:
+            except (Exception, KeyboardInterrupt):
+                # A cancel is safe after an ACK, never in the middle of a frame.
+                if at_boundary and not self._rxbuf:
                     try:
                         self._expect_kv(self._send_frame(P.MSG_PUT_CANCEL_V2, prefix))
                     except (OSError, RuntimeError, ValueError):
