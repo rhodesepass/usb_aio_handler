@@ -1118,7 +1118,7 @@ static bool handle_command_exec(responder_runtime_t* rt, const usb_responder_fra
 }
 
 static bool handle_frame(responder_runtime_t* rt, const usb_responder_frame_t* in) {
-    usb_responder_kv_t hello[3];
+    usb_responder_kv_t hello[4];
 
     switch ((usb_responder_msg_type_t)in->header.type) {
     case USB_RESPONDER_MSG_HELLO:
@@ -1127,7 +1127,8 @@ static bool handle_frame(responder_runtime_t* rt, const usb_responder_frame_t* i
         hello[1].key = "version";
         hello[1].value = "1";
         hello[2] = (usb_responder_kv_t){"file_put", "offset-sha256"};
-        return send_kv_response(rt, USB_RESPONDER_MSG_STATUS, in->header.request_id, hello, 3);
+        hello[3] = (usb_responder_kv_t){"file_commit", "conditional-v1"};
+        return send_kv_response(rt, USB_RESPONDER_MSG_STATUS, in->header.request_id, hello, 4);
 #ifdef EPASS_OPERATOR_CATALOG
     case USB_RESPONDER_MSG_OPERATOR_CATALOG:
     case USB_RESPONDER_MSG_OPERATOR_THUMBNAIL:

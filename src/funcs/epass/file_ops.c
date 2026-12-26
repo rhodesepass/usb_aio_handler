@@ -7,11 +7,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <poll.h>
 #include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/inotify.h>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -222,6 +224,9 @@ static usb_responder_upload_session_t* find_session(usb_responder_file_ops_t* op
 static usb_responder_upload_session_t* alloc_session(usb_responder_file_ops_t* ops) {
     for (size_t i = 0; i < USB_RESPONDER_MAX_UPLOAD_SESSIONS; ++i) {
         if (!ops->sessions[i].used) {
+            ops->sessions[i].dir_fd = -1;
+            ops->sessions[i].original_fd = -1;
+            ops->sessions[i].events_fd = -1;
             ops->sessions[i].used = true;
             return &ops->sessions[i];
         }
@@ -270,19 +275,31 @@ static bool same_inode(const struct stat *a, const struct stat *b) {
 
 /* Keep the inode pinned until cleanup or publication. A path may have
  * been removed and reused, including after an SD mount change. */
-static bool owns_upload(const char *path, int fd) {
+static const char *leaf_name(const char *path) {
+    return strrchr(path, '/') + 1;
+}
+
+static bool owns_upload(const usb_responder_upload_session_t *s, int fd) {
     struct stat file, current;
-    return fd >= 0 && !fstat(fd, &file) && !lstat(path, &current) &&
+    return fd >= 0 && !fstat(fd, &file) &&
+           !fstatat(s->dir_fd, leaf_name(s->temp_path), &current, AT_SYMLINK_NOFOLLOW) &&
            S_ISREG(current.st_mode) && same_inode(&file, &current);
+}
+
+static void release_upload(usb_responder_upload_session_t *s) {
+    if (s->events_fd >= 0) close(s->events_fd);
+    if (s->original_fd >= 0) close(s->original_fd);
+    if (s->dir_fd >= 0) close(s->dir_fd);
+    memset(s, 0, sizeof(*s));
 }
 
 static void discard_upload(usb_responder_upload_session_t *session) {
     if (session->fp) {
-        if (owns_upload(session->temp_path, fileno(session->fp)))
-            unlink(session->temp_path);
+        if (owns_upload(session, fileno(session->fp)))
+            unlinkat(session->dir_fd, leaf_name(session->temp_path), 0);
         fclose(session->fp);
     }
-    memset(session, 0, sizeof(*session));
+    release_upload(session);
 }
 
 static uint64_t monotonic_ms(void) {
@@ -393,6 +410,36 @@ static bool upload_path_busy(const usb_responder_file_ops_t *ops, const char *pa
     return false;
 }
 
+/* Keep the parent and the old inode pinned across requests. A one-shot
+ * inotify event also detects same-size rewrites with restored mtime. */
+static bool bind_upload(usb_responder_upload_session_t *s, bool checked) {
+    char *name = strrchr(s->final_path, '/') + 1;
+    char first = *name;
+    *name = '\0';
+    s->dir_fd = open(s->final_path, O_DIRECTORY | O_PATH | O_CLOEXEC);
+    *name = first;
+    struct stat parent;
+    if (s->dir_fd < 0 || fstat(s->dir_fd, &parent)) return false;
+    if (parent.st_dev != s->parent_dev || parent.st_ino != s->parent_ino) {
+        errno = ESTALE;
+        return false;
+    }
+    if (!checked) return true;
+    s->original_fd = openat(s->dir_fd, name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (s->original_fd < 0) return errno == ENOENT;
+    if (fstat(s->original_fd, &s->original)) return false;
+    if (!S_ISREG(s->original.st_mode)) {
+        errno = EINVAL;
+        return false;
+    }
+    s->events_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (s->events_fd < 0) return false;
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", s->original_fd);
+    return inotify_add_watch(s->events_fd, path, IN_ONESHOT | IN_MODIFY |
+                             IN_ATTRIB | IN_CLOSE_WRITE | IN_DELETE_SELF) >= 0;
+}
+
 static bool open_upload(usb_responder_file_ops_t *ops, usb_responder_upload_session_t *session,
                         const struct stat *parent) {
     const char *slash = strrchr(session->final_path, '/');
@@ -410,7 +457,8 @@ static bool open_upload(usb_responder_file_ops_t *ops, usb_responder_upload_sess
                  ".epass-usb-%016llx", random);
         if (same_upload_name(session->temp_path, session->final_path) ||
             upload_path_busy(ops, session->temp_path, parent, false)) continue;
-        int fd = open(session->temp_path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0666);
+        int fd = openat(session->dir_fd, leaf_name(session->temp_path),
+                        O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0666);
         if (fd < 0) {
             if (errno == EEXIST) continue;
             return false;
@@ -418,7 +466,7 @@ static bool open_upload(usb_responder_file_ops_t *ops, usb_responder_upload_sess
         session->fp = fdopen(fd, "wb");
         if (session->fp) return true;
         int error = errno;
-        if (owns_upload(session->temp_path, fd)) unlink(session->temp_path);
+        if (owns_upload(session, fd)) unlinkat(session->dir_fd, leaf_name(session->temp_path), 0);
         close(fd);
         errno = error;
         return false;
@@ -457,7 +505,8 @@ static bool begin_upload(
     uint32_t transfer_id,
     const char* relative_path,
     const char* desire_storage,
-    const char* perm) {
+    const char* perm,
+    bool checked) {
     usb_responder_upload_session_t* session = NULL;
     usb_responder_storage_t storage = USB_RESPONDER_STORAGE_NAND;
 
@@ -504,9 +553,14 @@ static bool begin_upload(
     }
     session->parent_dev = parent.st_dev;
     session->parent_ino = parent.st_ino;
+    if (!bind_upload(session, checked)) {
+        set_file_error("bind upload", session->final_path);
+        release_upload(session);
+        return false;
+    }
     if (!open_upload(ops, session, &parent)) {
         set_file_error("create upload", session->final_path);
-        session->used = false;
+        release_upload(session);
         return false;
     }
     /* 开局就没空间的话直接拒，别等写了 1MB 才发现。 */
@@ -533,7 +587,7 @@ bool usb_responder_file_begin_checked(usb_responder_file_ops_t *ops, uint32_t id
     }
     pthread_mutex_lock(&ops->lock);
     expire_uploads(ops);
-    bool ok = begin_upload(ops, id, path, storage, perm);
+    bool ok = begin_upload(ops, id, path, storage, perm, token != NULL);
     if (ok && token) {
         usb_responder_upload_session_t *s = find_session(ops, id);
         *token = s->token = nonce;
@@ -618,6 +672,90 @@ bool usb_responder_file_append_upload_chunk(usb_responder_file_ops_t *ops,
     return usb_responder_file_append_checked(ops, id, 0, 0, data, size);
 }
 
+static bool same_time(struct timespec a, struct timespec b) {
+    return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
+}
+
+static bool original_unchanged(const usb_responder_upload_session_t *s,
+                               const char *name, bool moved) {
+    const struct stat *a = &s->original;
+    struct stat b;
+    struct pollfd watch = {.fd = s->events_fd, .events = POLLIN};
+    /* Moving the old file can change ctime, but must not change mtime. */
+    return !fstatat(s->dir_fd, name, &b, AT_SYMLINK_NOFOLLOW) && same_inode(a, &b) &&
+           a->st_mode == b.st_mode && a->st_size == b.st_size &&
+           a->st_uid == b.st_uid && a->st_gid == b.st_gid && a->st_nlink == b.st_nlink &&
+           same_time(a->st_mtim, b.st_mtim) && (moved || same_time(a->st_ctim, b.st_ctim)) &&
+           poll(&watch, 1, 0) == 0;
+}
+
+static bool upload_recovery(const char *saved) {
+    char message[128];
+    snprintf(message, sizeof(message), "upload recovery required: %s", saved);
+    usb_responder_set_last_error(message);
+    return false;
+}
+
+static bool publish_upload(usb_responder_upload_session_t *s, int guard) {
+    const int dir = s->dir_fd;
+    const char *target = leaf_name(s->final_path);
+    const char *stage = leaf_name(s->temp_path);
+    struct stat parent;
+    if (!upload_parent(s->final_path, &parent) || parent.st_dev != s->parent_dev ||
+        parent.st_ino != s->parent_ino || !owns_upload(s, guard)) {
+        usb_responder_set_last_error("upload target changed");
+        return false;
+    }
+    if (!s->token) {
+        if (!renameat(dir, stage, dir, target)) return true;
+        set_file_error("finish upload", s->final_path);
+        return false;
+    }
+
+    /* Linux has no rename-if-inode operation. Claim the actual entry,
+     * verify what moved, then publish only into a still vacant name.
+     * Never replace a concurrent creator, even on the recovery path. */
+    char saved[48];
+    const bool replacing = s->original_fd >= 0;
+    if (replacing) {
+        if (!original_unchanged(s, target, false)) {
+            usb_responder_set_last_error("upload target changed");
+            return false;
+        }
+        unsigned long long suffix;
+        if (getrandom(&suffix, sizeof(suffix), 0) != sizeof(suffix)) {
+            usb_responder_set_last_error("cannot allocate recovery name");
+            return false;
+        }
+        snprintf(saved, sizeof(saved), ".epass-saved-%016llx", suffix);
+        if (renameat2(dir, target, dir, saved, RENAME_NOREPLACE)) {
+            if (errno == ENOENT) usb_responder_set_last_error("upload target changed");
+            else set_file_error("reserve upload target", s->final_path);
+            return false;
+        }
+    }
+    int error = 0;
+    if ((replacing && !original_unchanged(s, saved, true)) || !owns_upload(s, guard))
+        error = ESTALE;
+    else if (renameat2(dir, stage, dir, target, RENAME_NOREPLACE))
+        error = errno;
+    if (error) {
+        if (replacing && renameat2(dir, saved, dir, target, RENAME_NOREPLACE))
+            return upload_recovery(saved);
+        if (error == EEXIST || error == ESTALE) {
+            usb_responder_set_last_error("upload target changed");
+        } else {
+            errno = error;
+            set_file_error("publish upload", s->final_path);
+        }
+        return false;
+    }
+    /* A writer with the old file open may have changed it during publication. */
+    if (replacing && (!original_unchanged(s, saved, true) || unlinkat(dir, saved, 0)))
+        return upload_recovery(saved);
+    return true;
+}
+
 static bool finish_upload(usb_responder_file_ops_t* ops, uint32_t transfer_id,
     uint64_t token, uint64_t size, const uint8_t *hash) {
     usb_responder_upload_session_t* session = NULL;
@@ -654,20 +792,15 @@ static bool finish_upload(usb_responder_file_ops_t* ops, uint32_t transfer_id,
         discard_upload(session);
         return false;
     }
-    int error = fclose(fp) ? errno : 0;
-    bool ours = owns_upload(session->temp_path, guard);
-    if (!ours) error = ESTALE;
-    if (!error && rename(session->temp_path, session->final_path)) error = errno;
-    if (error && ours) unlink(session->temp_path);
+    bool ok = fclose(fp) == 0;
+    session->fp = NULL;
+    if (!ok) set_file_error("close upload", session->temp_path);
+    else ok = publish_upload(session, guard);
+    if (!ok && owns_upload(session, guard))
+        unlinkat(session->dir_fd, leaf_name(session->temp_path), 0);
     close(guard);
-    if (error) {
-        errno = error;
-        set_file_error("finish upload", session->final_path);
-        memset(session, 0, sizeof(*session));
-        return false;
-    }
-    memset(session, 0, sizeof(*session));
-    return true;
+    release_upload(session);
+    return ok;
 }
 
 bool usb_responder_file_finish_checked(usb_responder_file_ops_t *ops, uint32_t id,

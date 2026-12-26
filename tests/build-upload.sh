@@ -7,4 +7,4 @@ epass="$src/funcs/epass"
     -I"$src" -I"$epass" "$base/tests/upload_server.c" "$src/aio_util.c" \
     "$epass/file_ops.c" "$epass/protocol.c" "$epass/crc32.c" "$epass/io_utils.c" \
     "$epass/shell_exec.c" "$epass/functionfs_descriptors.c" "$src/funcs/fido/third_party/sha256.c" \
-    -o "${1:?pass output path}"
+    -Wl,--wrap=renameat2 -o "${1:?pass output path}"

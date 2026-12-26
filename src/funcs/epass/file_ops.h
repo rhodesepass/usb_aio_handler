@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <pthread.h>
 #include "../fido/third_party/sha256.h"
@@ -21,6 +22,10 @@ typedef struct usb_responder_upload_session {
     FILE* fp;
     dev_t parent_dev;
     ino_t parent_ino;
+    int dir_fd;
+    int original_fd; /* -1 when BEGIN found no target. */
+    int events_fd;
+    struct stat original;
     char temp_path[USB_RESPONDER_PATH_MAX_LEN];
     char final_path[USB_RESPONDER_PATH_MAX_LEN];
     uint64_t bytes_written;

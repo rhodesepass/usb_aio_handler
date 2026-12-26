@@ -4,6 +4,24 @@
 
 static responder_runtime_t rt;
 
+/* Link only into the pipe harness. Force precise interleavings that are
+ * otherwise too short to reproduce reliably from the Python process. */
+int __real_renameat2(int, const char *, int, const char *, unsigned);
+int __wrap_renameat2(int dir, const char *from, int out, const char *to, unsigned flags) {
+    assert(flags == RENAME_NOREPLACE);
+    if (!strcmp(from, "target") && !faccessat(dir, "race-before", F_OK, 0))
+        assert(!renameat(dir, "race-before", dir, from));
+    if (!strncmp(from, ".epass-usb-", 11)) {
+        if (!faccessat(dir, "race-during", F_OK, 0))
+            assert(!renameat(dir, "race-during", dir, to));
+        if (!faccessat(dir, "fail-publish", F_OK, 0)) {
+            errno = EIO;
+            return -1;
+        }
+    }
+    return __real_renameat2(dir, from, out, to, flags);
+}
+
 int main(int argc, char **argv) {
     rt.ep0_fd = argc == 2 ? atoi(argv[1]) : -1;
     rt.ep_in_fd = STDOUT_FILENO;

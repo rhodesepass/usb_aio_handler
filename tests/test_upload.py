@@ -112,6 +112,86 @@ class UploadTest(unittest.TestCase):
             self.assertEqual(self.dest.read_bytes(), piece * count)
             self.assertEqual(self.dest.stat().st_mode & 0o777, 0o600)
 
+    def test_conditional_upload(self):
+        hello = self.c.hello()
+        self.assertEqual(hello["file_put"], "offset-sha256")
+        self.assertEqual(hello["file_commit"], "conditional-v1")
+        for mutation in ("create", "delete", "replace", "write", "restore", "chmod"):
+            with self.subTest(mutation=mutation):
+                self.dest.write_bytes(b"OLD")
+                if mutation == "create":
+                    self.dest.unlink()
+                key = self.begin()
+                self.chunk(key, 0, b"NEW")
+                if mutation == "delete":
+                    self.dest.unlink()
+                elif mutation == "replace":
+                    other = self.root / "other"
+                    other.write_bytes(b"OLD")
+                    other.replace(self.dest)
+                elif mutation == "chmod":
+                    self.dest.chmod(0o640)
+                elif mutation == "restore":
+                    before = self.dest.stat()
+                    self.dest.write_bytes(b"EXT")
+                    os.utime(self.dest, ns=(before.st_atime_ns, before.st_mtime_ns))
+                else:
+                    self.dest.write_bytes(b"EXT")
+                expected = self.dest.read_bytes() if self.dest.exists() else None
+                with self.assertRaisesRegex(RuntimeError, "upload target changed"):
+                    self.end(key, b"NEW")
+                self.assertEqual(self.dest.read_bytes() if self.dest.exists() else None, expected)
+                self.assertFalse(list(self.root.glob(".epass-*")))
+                self.end(self.begin(), b"")
+
+    def test_replaced_parent_keeps_both_directories_intact(self):
+        folder = self.root / "folder"
+        folder.mkdir()
+        key = self.begin(args=p.encode_kv([("path", str(folder / "target"))]))
+        old = self.root / "old"
+        folder.rename(old)
+        folder.mkdir()
+        with self.assertRaisesRegex(RuntimeError, "upload target changed"):
+            self.end(key, b"")
+        self.assertFalse(list(old.iterdir()))
+        self.assertFalse(list(folder.iterdir()))
+
+    def test_actual_entry_moved_under_contention(self):
+        key = self.begin()
+        (self.root / "race-before").write_bytes(b"OTHER")
+        with self.assertRaisesRegex(RuntimeError, "upload target changed"):
+            self.end(key, b"")
+        self.assertEqual(self.dest.read_bytes(), b"OTHER")
+        self.assertFalse(list(self.root.glob(".epass-*")))
+
+    def test_recovery_never_overwrites_new_creator(self):
+        key = self.begin()
+        (self.root / "race-during").write_bytes(b"OTHER")
+        with self.assertRaisesRegex(RuntimeError, "upload recovery required") as error:
+            self.end(key, b"")
+        saved, = self.root.glob(".epass-saved-*")
+        self.assertIn(saved.name, str(error.exception))
+        self.assertEqual(saved.read_bytes(), b"OLD")
+        self.assertEqual(self.dest.read_bytes(), b"OTHER")
+        self.end(self.begin(), b"")
+        self.assertEqual(saved.read_bytes(), b"OLD")
+
+    def test_publish_failure_restores_original(self):
+        key = self.begin()
+        (self.root / "fail-publish").touch()
+        with self.assertRaisesRegex(RuntimeError, "publish upload"):
+            self.end(key, b"")
+        self.assertEqual(self.dest.read_bytes(), b"OLD")
+        self.assertFalse(list(self.root.glob(".epass-*")))
+
+    def test_cancel_releases_descriptors(self):
+        fds = Path(f"/proc/{self.server.pid}/fd")
+        self.c.hello()
+        before = len(list(fds.iterdir()))
+        for i in range(64):
+            self.c.request(43, self.begin())
+        self.assertEqual(len(list(fds.iterdir())), before)
+
     def test_stale_and_conflicting_frames(self):
         old, key = self.begin(), self.begin()
         self.assertNotEqual(key, old)
@@ -273,13 +353,19 @@ class UploadTest(unittest.TestCase):
         link.symlink_to(folder, target_is_directory=True)
         parent = p.encode_kv([("path", str(link))])
         child = p.encode_kv([("path", str(link / "target"))])
-        for first, second in ((parent, child), (child, parent)):
-            key = self.begin(7, first)
-            with self.assertRaisesRegex(RuntimeError, "busy"):
-                self.begin(8, second)
-            self.c.request(p.MSG_PUT_CANCEL_V2, key)
-            self.assertTrue(link.is_symlink())
-            self.assertEqual(list(folder.iterdir()), [])
+        # V2 refuses a symlink as the destination. Legacy reservations still
+        # protect an ancestor link in both orders.
+        with self.assertRaisesRegex(RuntimeError, "bind upload"):
+            self.begin(7, parent)
+        key = self.begin(7, child)
+        with self.assertRaisesRegex(RuntimeError, "busy"):
+            self.c.request(10, parent, 8)
+        self.c.request(43, key)
+        self.c.request(10, parent, 7)
+        with self.assertRaisesRegex(RuntimeError, "busy"):
+            self.begin(8, child)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(list(folder.iterdir()), [])
 
     def test_replaced_staging_is_neither_published_nor_deleted(self):
         for cancel in (False, True):
