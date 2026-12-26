@@ -1,7 +1,7 @@
 # usb_aio_handler
 
 USB FunctionFS 管理器。greeter 收到主机的 `ENABLE` 事件后，启用上次选择的模式，
-同时询问是否切换。首次连接时直接显示模式选择。选择保存在 `/root/.epass/epass_usb_mode`。
+同时询问是否切换。首次连接时直接显示模式选择。除蓝牙适配器外，选择保存在 `/root/.epass/epass_usb_mode`。
 `usbaioctl menu` 可直接打开选单，拔线时选择会在下次连接时生效。
 FunctionFS 判断主机枚举。支持 `/sys/class/udc/<udc>/frame_number` 的内核也检测 USB 帧是否停滞，
 用于处理拔线时未及时上报 FunctionFS 事件的控制器。
@@ -11,6 +11,45 @@ FIDO 模式下，主机挂起 HID 时也可能停止发送 USB 帧。收到 `SUS
 `/sys/class/power_supply/epass-bmc/status` 连续 4.5 秒为 `Discharging` 才回到 greeter。
 外电仍在、读数未知或读取失败时保留 FIDO 并继续检查。收到 `ENABLE` 或 `RESUME`
 会清除待确认状态。此接口来自 BMC 和内核轮询，快速拔插可能不会重新弹出选单。
+
+## 蓝牙适配器
+
+先更新支持 SPI op 10 的 C3 固件，再安装提供 `/dev/epass-bmc-hci` 的 D1s 内核、
+配套主界面和本服务。用数据线连接 Linux 电脑，关闭通行证的飞行模式，断开手机蓝牙和
+蓝牙键鼠，等固件升级完成。在通行证上选择「设置 → 连接与设备 → USB 模式 → 蓝牙适配器」。
+仅在主机已连接且设备节点可用时显示该项。此选择只对本次连接生效。
+接管期间手机蓝牙管理、擦身通信和本地 BLE 输入暂停，USB 管理连接也会断开。
+退出时选择其他 USB 模式或拔线。下次连接仍按原首选项启动。
+
+在电脑上用 `lsusb -t` 检查 `btusb`，再用 `bluetoothctl` 的 `list` 和
+`select <地址>` 选中新出现的控制器，依次执行 `power on`、`scan le` 和 `scan off`。
+还需用已知外设检查 GATT 读写、断开与重连。用通行证本地终端调试时，可执行
+`usbaioctl select ble`、`usbaioctl status` 和 `usbaioctl resume`。
+`func=ble` 表示当前 USB 功能，主机配置和控制器初始化可能仍在进行中。
+
+- 设备与接口类均为 `e0/01/01`，开发用 USB ID 为 `1d6b:0207`。按
+  [Bluetooth USB HCI 传输规范](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-61/out/en/host-controller-interface/usb-transport-layer.html)
+  将命令、事件、ACL 映射到 EP0、中断 IN 和双向 Bulk 端点。只提供 BLE 数据接口，无 SCO 或经典蓝牙。
+- 收到 FunctionFS `ENABLE` 后独占打开设备节点，D1s 仅转换 USB 和 H4 帧。
+  服务默认使用标准 BLE。兼容性试验可在启动 `usb_aio_handler` 时设置
+  `EPASS_HCI_COMPAT=1`，服务在首次收发前请求 C3 开启兼容应答。开关在服务进程内生效，
+  重启时去掉该环境变量即可恢复默认行为。Windows 兼容性仍待实测。
+- 主机 10 秒内未配置、控制器拒绝接管、报文异常或传输持续受阻时退出。
+  释放时先解绑 UDC，再回收线程、关闭控制器。启动失败会在重新枚举后的 USB 菜单中提示。
+  `DISABLE` 和 `UNBIND` 立即结束会话。单纯挂起或停帧时按 FIDO 的外电策略确认拔线，
+  保留期间持续读取 HCI 节点以续租。
+
+在 Linux 主机运行以下回归。测试用本地套接字模拟端点和 HCI 设备，覆盖全速和高速描述符、
+命令、事件、ACL 分片、反压、兼容开关、异常和重入。测试主动注入错误，最后一行应显示 `PASS`。
+
+```sh
+(
+    test_bin=$(mktemp) || exit
+    trap 'unlink "$test_bin"' EXIT
+    cc -D_GNU_SOURCE -std=c11 -Wall -Wextra -Werror -Isrc -pthread \
+        tests/test_ble.c src/aio_log.c src/aio_util.c -o "$test_bin" && "$test_bin"
+)
+```
 
 ## 管理 APP 模式的文件上传
 

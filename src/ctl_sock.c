@@ -44,7 +44,7 @@ void ctl_sock_process(int lfd, ctl_cmd_handler_t handler, void *ctx) {
         while (r > 0 && (cmd[r - 1] == '\n' || cmd[r - 1] == '\r')) cmd[--r] = '\0';
         reply[0] = '\0';
         handler(ctx, cmd, reply, sizeof(reply));
-        send(cfd, reply, strlen(reply), 0);
+        send(cfd, reply, strlen(reply), MSG_NOSIGNAL);
     }
     close(cfd);
 }

@@ -112,6 +112,7 @@ static void remove_known_residue(void) {
     remove_function("ffs.mtp", "/dev/ffs-mtp");
     remove_function("ffs.epass", "/dev/ffs-epass");
     remove_function("ffs.fido", "/dev/ffs-fido");
+    remove_function("ffs.ble", "/dev/ffs-ble");
     remove_function("acm.usb0", NULL);
     remove_function("rndis.usb0", NULL);
 }
@@ -204,6 +205,13 @@ int gadget_prepare(const gadget_func_cfg_t *c) {
 
     snprintf(v, sizeof(v), "0x%04X", c->id_product);
     wfile(GROOT "/idProduct", v);
+    /* g1 在模式间复用，切出蓝牙后必须恢复按接口匹配。 */
+    if (!wfile(GROOT "/bDeviceClass", c->bluetooth ? "0xe0" : "0") ||
+        !wfile(GROOT "/bDeviceSubClass", c->bluetooth ? "1" : "0") ||
+        !wfile(GROOT "/bDeviceProtocol", c->bluetooth ? "1" : "0")) {
+        log_error("gadget: cannot set device class");
+        return -1;
+    }
     snprintf(v, sizeof(v), "0x%04X", s_bcd_device++);
     wfile(GROOT "/bcdDevice", v);
     wfile(GROOT "/strings/0x409/product", c->product ? c->product : "Electric Pass");

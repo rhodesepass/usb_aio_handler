@@ -22,12 +22,14 @@ enum {
     UIX_USB_CHOICE_EPASS = 1,
     UIX_USB_CHOICE_FIDO = 2,
     UIX_USB_CHOICE_CHARGE_ONLY = 3,
+    UIX_USB_CHOICE_BLE = 4,
     UIX_USB_CHOICE_COUNT,
 };
 
 #define UIX_USB_CURRENT_SHIFT     8
 #define UIX_USB_SELECT_MANUAL     (1u << 16)
 #define UIX_USB_SELECT_CONNECTED  (1u << 17)
+#define UIX_USB_SELECT_BLE_FAILED (1u << 18)
 
 typedef struct {
     int fd; // <0 = 未连接

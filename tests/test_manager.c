@@ -8,6 +8,7 @@
 #define QUICK_START_ACTIVE "quick-start"
 #define DISPLAY_LOCK "display.lock"
 #define BMC_STATUS_PATH "battery-status"
+#define BMC_HCI_PATH "hci-node"
 #include "../src/manager.c"
 
 static int bind_count;
@@ -33,9 +34,11 @@ static const usb_func_ops_t funcs[] = {
     [USB_FUNC_MTP] = { .name = "mtp", .ffs_instance = "mtp", .start = func_start, .stop = func_stop },
     [USB_FUNC_EPASS] = { .name = "epass", .start = func_start, .stop = func_stop },
     [USB_FUNC_FIDO] = { .name = "fido", .start = func_start, .stop = func_stop },
+    [USB_FUNC_BLE] = { .name = "ble", .start = func_start, .stop = func_stop },
 };
 const usb_func_ops_t *usb_func_table[USB_FUNC_COUNT] = {
     &funcs[USB_FUNC_GREETER], &funcs[USB_FUNC_MTP], &funcs[USB_FUNC_EPASS], &funcs[USB_FUNC_FIDO],
+    &funcs[USB_FUNC_BLE],
 };
 
 const usb_func_ops_t *usb_func_by_name(const char *name, usb_func_id_t *id) {
@@ -290,6 +293,76 @@ static void check_fido_unplug(void) {
     assert(unlink(BMC_STATUS_PATH) == 0);
 }
 
+static void check_ble(void) {
+    char reply[128];
+    assert(M.current == USB_FUNC_EPASS && M.preferred == UIX_USB_CHOICE_EPASS);
+    assert(!choice_available(UIX_USB_CHOICE_BLE));
+    ctl_handler(NULL, "select ble", reply, sizeof(reply));
+    assert(!strncmp(reply, "ERR", 3) && M.current == USB_FUNC_EPASS);
+    int fd = open(BMC_HCI_PATH, O_CREAT | O_RDWR, 0600);
+    assert(fd >= 0 && !close(fd));
+    assert(resume_greeter() == 0 && !choice_available(UIX_USB_CHOICE_BLE));
+    ctl_handler(NULL, "select ble", reply, sizeof(reply));
+    assert(!strncmp(reply, "ERR", 3));
+
+    bus(UF_EVT_ENABLE);
+    try_ask();
+    assert(menu_options == (31 | UIX_USB_SELECT_CONNECTED | mode_bit(UIX_USB_CHOICE_EPASS)));
+    answer(UIX_CONFIRMED, UIX_USB_CHOICE_BLE);
+    assert(M.current == USB_FUNC_BLE && prepared.bluetooth);
+    assert(M.preferred == UIX_USB_CHOICE_EPASS);
+    M.preferred = UIX_USB_CHOICE_COUNT;
+    load_preference();
+    assert(M.preferred == UIX_USB_CHOICE_EPASS);
+    bus(UF_EVT_ENABLE);
+    ctl_handler(NULL, "status", reply, sizeof(reply));
+    assert(strstr(reply, "func=ble suspended=0 preferred=epass"));
+    open_manual_menu();
+    assert(menu_options & mode_bit(UIX_USB_CHOICE_BLE));
+    answer(UIX_DENIED, 0);
+    bus(UF_EVT_SUSPEND);
+    on_loss_timeout();
+    frame_number = 7;
+    power_status("Not charging");
+    for (int ms = 0; ms <= 12000; ms += 500) check_bus_frames(ms);
+    assert(M.current == USB_FUNC_BLE && M.connected);
+    bus(UF_EVT_RESUME);
+    assert(!M.loss_pending);
+    power_status("Discharging");
+    for (int ms = 0; ms <= 7000; ms += 500) check_bus_frames(ms);
+    assert(M.current == USB_FUNC_GREETER && !M.connected && !prepared.bluetooth);
+    frame_number = -1;
+    assert(unlink(BMC_STATUS_PATH) == 0);
+
+    bus(UF_EVT_ENABLE);
+    assert(M.current == USB_FUNC_EPASS);
+    ctl_handler(NULL, "select ble", reply, sizeof(reply));
+    assert(!strcmp(reply, "OK") && M.current == USB_FUNC_BLE);
+    bus(UF_EVT_FATAL); /* Old BMC refuses OPEN. */
+    assert(M.current == USB_FUNC_GREETER && !M.connected && !prepared.bluetooth);
+    bus(UF_EVT_ENABLE);
+    try_ask();
+    assert(menu_options & UIX_USB_SELECT_BLE_FAILED);
+    answer(UIX_CONFIRMED, UIX_USB_CHOICE_BLE);
+    bus(UF_EVT_ENABLE);
+    bus(UF_EVT_DISABLE);
+    assert(M.current == USB_FUNC_GREETER && !M.connected && !prepared.bluetooth);
+    bus(UF_EVT_ENABLE);
+    try_ask();
+    assert(!(menu_options & UIX_USB_SELECT_BLE_FAILED) && M.current == USB_FUNC_EPASS);
+    answer(UIX_CONFIRMED, UIX_USB_CHOICE_BLE);
+    bus(UF_EVT_ENABLE);
+    open_manual_menu();
+    answer(UIX_CONFIRMED, UIX_USB_CHOICE_EPASS);
+    assert(M.current == USB_FUNC_EPASS && !prepared.bluetooth);
+    FILE *f = fopen(USB_MODE_PATH, "w");
+    assert(f && fprintf(f, "ble\n") > 0 && !fclose(f));
+    M.preferred = UIX_USB_CHOICE_COUNT;
+    load_preference();
+    assert(M.preferred == UIX_USB_CHOICE_COUNT);
+    assert(unlink(BMC_HCI_PATH) == 0);
+}
+
 int main(void) {
     char workdir[] = "/tmp/epass-usb-mode-test.XXXXXX";
     assert(mkdtemp(workdir) && chdir(workdir) == 0);
@@ -394,8 +467,9 @@ int main(void) {
     assert(!M.connected && M.current == USB_FUNC_GREETER);
     bus(UF_EVT_ENABLE);
     assert(M.connected && M.ask_requested && M.current == USB_FUNC_EPASS);
+    check_ble();
     assert(unlink(USB_MODE_PATH) == 0 && chdir("/") == 0 && rmdir(workdir) == 0);
     close(M.timerfd);
-    puts("PASS: USB mode persistence, FIDO suspend and unplug, reconnect, debounce, menu, fallback and display recovery");
+    puts("PASS: USB mode persistence, BLE takeover, suspend and unplug, reconnect, debounce, menu, fallback and display recovery");
     return 0;
 }

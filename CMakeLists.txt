@@ -45,6 +45,7 @@ add_executable(usb_aio_handler
     src/aio_log.c
     src/aio_util.c
     src/func_table.c
+    src/funcs/ble/ble_module.c
     src/funcs/greeter/greeter.c
     src/funcs/epass/epass_module.c
     src/funcs/epass/responder.c

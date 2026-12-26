@@ -1,6 +1,7 @@
 #include "manager.h"
 #include "aio_log.h"
 #include "ctl_sock.h"
+#include "funcs/ble/ble_module.h"
 #include "gadget.h"
 #include "ui_ipc.h"
 #include "usb_func.h"
@@ -41,6 +42,7 @@ static const usb_func_id_t choice_func[] = {
     [UIX_USB_CHOICE_EPASS] = USB_FUNC_EPASS,
     [UIX_USB_CHOICE_FIDO] = USB_FUNC_FIDO,
     [UIX_USB_CHOICE_CHARGE_ONLY] = USB_FUNC_GREETER,
+    [UIX_USB_CHOICE_BLE] = USB_FUNC_BLE,
 };
 
 typedef struct {
@@ -66,6 +68,8 @@ static struct {
     bool display;
     usb_func_id_t after_display;
     bool connected;
+    bool ble_enabled;
+    bool ble_failed;
     bool quick_start;
     int last_frame;
     int64_t frame_changed_ms;
@@ -137,6 +141,10 @@ static void end_ask(bool cancel_remote) {
 }
 
 static bool choice_available(uint32_t choice) {
+    if (choice == UIX_USB_CHOICE_BLE &&
+        (!M.connected || (M.loss_pending && M.current != USB_FUNC_BLE) ||
+         access(BMC_HCI_PATH, R_OK | W_OK) != 0))
+        return false;
     return choice < UIX_USB_CHOICE_COUNT && usb_func_table[choice_func[choice]];
 }
 
@@ -154,7 +162,8 @@ static void load_preference(void) {
     if (fgets(line, sizeof(line), f)) {
         line[strcspn(line, "\r\n")] = '\0';
         for (uint32_t choice = 0; choice < UIX_USB_CHOICE_COUNT; ++choice) {
-            if (choice_available(choice) && strcmp(line, choice_name(choice)) == 0) {
+            if (choice != UIX_USB_CHOICE_BLE && choice_available(choice) &&
+                strcmp(line, choice_name(choice)) == 0) {
                 M.preferred = choice;
                 break;
             }
@@ -164,7 +173,8 @@ static void load_preference(void) {
 }
 
 static void remember_choice(uint32_t choice) {
-    if (M.preferred == choice) return;
+    /* PC 接管后手机不能连回本机，必须每次接线重新选择。 */
+    if (choice == UIX_USB_CHOICE_BLE || M.preferred == choice) return;
     FILE *f = fopen(USB_MODE_TEMP, "w");
     if (!f) {
         log_error("usb mode: open: %s", strerror(errno));
@@ -198,6 +208,7 @@ static uint32_t current_choice(void) {
 static uint32_t usb_select_options(uint32_t current) {
     uint32_t options = M.ask_manual ? UIX_USB_SELECT_MANUAL : 0;
     if (M.connected) options |= UIX_USB_SELECT_CONNECTED;
+    if (M.ble_failed) options |= UIX_USB_SELECT_BLE_FAILED;
     for (uint32_t choice = 0; choice < UIX_USB_CHOICE_COUNT; ++choice)
         if (choice_available(choice)) options |= 1u << choice;
     if (choice_available(current)) options |= 1u << (current + UIX_USB_CURRENT_SHIFT);
@@ -216,6 +227,7 @@ static void try_ask(void) {
     uint32_t timeout_ms = M.ask_manual || current == UIX_USB_CHOICE_COUNT ? 60000 : 30000;
     int rc = ui_ipc_usb_select_start(&M.ui, usb_select_options(current), timeout_ms, &M.ask_session);
     if (rc == 0) {
+        M.ble_failed = false;
         log_info("ask: UI session %u started", M.ask_session);
     } else {
         /* -2 = 屏上已有别的弹窗，稍后重试；其他失败同样节流重试 */
@@ -281,6 +293,7 @@ static int switch_to(usb_func_id_t id) {
         .product = ops->product,
         .id_product = ops->id_product,
         .os_desc = ops->needs_os_desc,
+        .bluetooth = id == USB_FUNC_BLE,
     };
     if (id == USB_FUNC_GREETER && M.quick_start) {
         cfg.product = "ePass Quick Start";
@@ -299,6 +312,7 @@ static int switch_to(usb_func_id_t id) {
         goto fail;
     }
     M.current = (int)id;
+    M.ble_enabled = false;
     M.retry_at_ms = 0;
     M.retry_delay_ms = 0;
     log_info("switch: %s up", ops->name);
@@ -310,6 +324,10 @@ fail:
     M.gadget_ready = false;
     if (id != USB_FUNC_GREETER) {
         log_info("switch: falling back to greeter");
+        if (id == USB_FUNC_BLE) {
+            M.ble_failed = true;
+            M.connected = false;
+        }
         switch_to(USB_FUNC_GREETER);
         return -1;
     }
@@ -353,8 +371,15 @@ static void on_func_event(const evt_msg_t *m) {
     log_info("evt: %s from %s (state=%s)", en[m->evt], usb_func_table[m->id]->name,
              state_name());
 
+    if (m->id == USB_FUNC_BLE && (m->evt == UF_EVT_DISABLE || m->evt == UF_EVT_FATAL)) {
+        /* 断开后不能把已借出的控制器交给下一台主机。 */
+        if (m->evt == UF_EVT_FATAL && !M.ble_enabled) M.ble_failed = true;
+        resume_greeter();
+        return;
+    }
     switch ((usb_func_event_t)m->evt) {
         case UF_EVT_ENABLE:
+            if (m->id == USB_FUNC_BLE) M.ble_enabled = true;
             disarm_loss_timer();
             /* 主动切换功能也会重新枚举，本次插入只询问一次。 */
             if (!M.connected) {
@@ -387,9 +412,14 @@ static void link_lost(void) {
     if (M.current != USB_FUNC_GREETER) switch_to(USB_FUNC_GREETER);
 }
 
+static bool needs_power_confirmation(void) {
+    /* HID 和 btusb 空闲时都可能选择性挂起并停止发送帧。 */
+    return M.current == USB_FUNC_FIDO || M.current == USB_FUNC_BLE;
+}
+
 static void on_loss_timeout(void) {
     if (!M.loss_pending) return;
-    if (M.current == USB_FUNC_FIDO) {
+    if (needs_power_confirmation()) {
         M.loss_expired = true;
         return;
     }
@@ -419,8 +449,8 @@ static void check_bus_frames(int64_t now) {
     M.next_frame_ms = now + USB_FRAME_SAMPLE_MS;
     /* MUSB can leave the gadget configured until the host resets it on replug. */
     bool stalled = frame >= 0 && now - M.frame_changed_ms >= M.suspend_timeout_ms;
-    if (M.current == USB_FUNC_FIDO) {
-        /* HID 选择性挂起也会停帧。外电仍在或状态未知时，保留端点并继续复查。 */
+    if (needs_power_confirmation()) {
+        /* 外电仍在或状态未知时，保留端点并继续复查。 */
         if ((!M.loss_expired && !stalled) || !bmc_discharging()) {
             M.discharge_deadline_ms = 0;
             return;
@@ -428,7 +458,8 @@ static void check_bus_frames(int64_t now) {
         if (!M.discharge_deadline_ms)
             M.discharge_deadline_ms = now + POWER_LOSS_CONFIRM_MS;
         if (now < M.discharge_deadline_ms) return;
-        log_info("FIDO bus inactive and external power lost, treating as unplug");
+        log_info("%s bus inactive and external power lost, treating as unplug",
+                 usb_func_table[M.current]->name);
     } else {
         if (!stalled) return;
         log_info("USB frame number stalled for %ums, treating as unplug", M.suspend_timeout_ms);
@@ -457,7 +488,7 @@ static void reclaim_display(void) {
 /* ---- ctl 命令 ---- */
 static void ctl_handler(void *ctx, const char *cmd, char *reply, size_t cap) {
     (void)ctx;
-    log_info("ctl: '%s'", cmd);
+    if (strcmp(cmd, "status") != 0) log_info("ctl: '%s'", cmd);
     if (strcmp(cmd, "status") == 0) {
         const char *fn = M.current >= 0 ? usb_func_table[M.current]->name : "-";
         snprintf(reply, cap, "OK state=%s func=%s suspended=%d preferred=%s",
@@ -481,6 +512,8 @@ static void ctl_handler(void *ctx, const char *cmd, char *reply, size_t cap) {
         usb_func_id_t id;
         if (!usb_func_by_name(cmd + 7, &id)) {
             snprintf(reply, cap, "ERR unknown/uncompiled func '%s'", cmd + 7);
+        } else if (id == USB_FUNC_BLE && !choice_available(UIX_USB_CHOICE_BLE)) {
+            snprintf(reply, cap, "ERR BLE requires a USB host and BMC HCI");
         } else {
             end_ask(true);
             snprintf(reply, cap, switch_to(id) == 0 ? "OK" : "ERR switch failed");
@@ -491,7 +524,8 @@ static void ctl_handler(void *ctx, const char *cmd, char *reply, size_t cap) {
                 snprintf(reply, cap, "ERR display unavailable");
                 return;
             }
-            M.after_display = M.current < 0 ? USB_FUNC_GREETER : (usb_func_id_t)M.current;
+            M.after_display = M.current < 0 || M.current == USB_FUNC_BLE
+                              ? USB_FUNC_GREETER : (usb_func_id_t)M.current;
             M.display = true;
         }
         /* 外接串口在 Host 模式下独占控制器，直到显式 resume/select。 */

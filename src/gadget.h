@@ -8,6 +8,7 @@ typedef struct {
     const char *product; /* NULL = 默认 "Electric Pass" */
     uint16_t id_product;
     bool os_desc;
+    bool bluetooth;
 } gadget_func_cfg_t;
 
 int  gadget_init(void);      /* configfs 挂载 + 清残留 + g1 骨架 */
