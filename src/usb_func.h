@@ -7,7 +7,6 @@ typedef enum {
     USB_FUNC_MTP,
     USB_FUNC_EPASS,
     USB_FUNC_FIDO,
-    USB_FUNC_BLE,
     USB_FUNC_COUNT,
 } usb_func_id_t;
 

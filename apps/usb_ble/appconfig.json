@@ -1,0 +1,19 @@
+{
+  "version": 2,
+  "app_ver": 1,
+  "name": "蓝牙适配器",
+  "uuid": "63ffd6de-c6e5-4d8e-a301-4d521470c495",
+  "description": "让 Linux 电脑通过 USB 使用通行证的低功耗蓝牙。",
+  "executable": { "file": "usb_ble" },
+  "type": "bg",
+  "usb_mode": {
+    "id": "ble",
+    "name": "蓝牙适配器",
+    "description": "让 Linux 电脑使用本机的低功耗蓝牙，仅本次有效。请先关闭飞行模式，断开手机蓝牙连接。接管后手机蓝牙管理和擦身通信暂停，切换模式或拔线后恢复。",
+    "exclusive": true,
+    "requires_host": true,
+    "remember": false,
+    "hide_from_apps": true,
+    "requires_bmc_hci": true
+  }
+}

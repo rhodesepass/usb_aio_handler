@@ -109,7 +109,7 @@ static ssize_t fake_write(int fd, const void *buf, size_t n) {
 }
 
 static void emit(uf_event_sink_t *sink, usb_func_event_t event) {
-    assert(sink->id == USB_FUNC_BLE);
+    assert(sink->id == USB_FUNC_COUNT);
     assert(write(fds[NOTIFY][0], &event, sizeof(event)) == sizeof(event));
 }
 
@@ -151,7 +151,7 @@ static void start(unsigned packet, bool use_compat) {
     opened = pulls = compat_calls = zlp = busy = stalls = 0;
     for (int i = 0; i < CHANNELS; ++i)
         assert(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, fds[i]));
-    uf_event_sink_t sink = { .emit = emit, .id = USB_FUNC_BLE };
+    uf_event_sink_t sink = { .emit = emit, .id = USB_FUNC_COUNT };
     assert(!ble_ops.start(&sink));
     uint8_t expected[] = {
         3,0,0,0, 80,0,0,0, 0x43,0,0,0, 4,0,0,0, 4,0,0,0,

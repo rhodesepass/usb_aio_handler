@@ -8,7 +8,8 @@
 #define QUICK_START_ACTIVE "quick-start"
 #define DISPLAY_LOCK "display.lock"
 #define BMC_STATUS_PATH "battery-status"
-#define BMC_HCI_PATH "hci-node"
+#define USB_PLUGIN_LOCK "plugin.lock"
+#include <sys/socket.h>
 #include "../src/manager.c"
 
 static int bind_count;
@@ -34,17 +35,15 @@ static const usb_func_ops_t funcs[] = {
     [USB_FUNC_MTP] = { .name = "mtp", .ffs_instance = "mtp", .start = func_start, .stop = func_stop },
     [USB_FUNC_EPASS] = { .name = "epass", .start = func_start, .stop = func_stop },
     [USB_FUNC_FIDO] = { .name = "fido", .start = func_start, .stop = func_stop },
-    [USB_FUNC_BLE] = { .name = "ble", .start = func_start, .stop = func_stop },
 };
 const usb_func_ops_t *usb_func_table[USB_FUNC_COUNT] = {
     &funcs[USB_FUNC_GREETER], &funcs[USB_FUNC_MTP], &funcs[USB_FUNC_EPASS], &funcs[USB_FUNC_FIDO],
-    &funcs[USB_FUNC_BLE],
 };
 
 const usb_func_ops_t *usb_func_by_name(const char *name, usb_func_id_t *id) {
     for (int i = 0; i < USB_FUNC_COUNT; ++i) {
         if (strcmp(funcs[i].name, name) == 0) {
-            *id = (usb_func_id_t)i;
+            if (id) *id = (usb_func_id_t)i;
             return &funcs[i];
         }
     }
@@ -100,7 +99,7 @@ static void answer(uint32_t state, uint32_t choice) {
 
 static void open_manual_menu(void) {
     char reply[64];
-    ctl_handler(NULL, "menu", reply, sizeof(reply));
+    ctl_handler(-1, "menu", reply, sizeof(reply));
     assert(strcmp(reply, "OK") == 0 && M.ask_manual);
     try_ask();
     assert(menu_options & UIX_USB_SELECT_MANUAL);
@@ -115,7 +114,7 @@ static void check_recovery(void) {
     char reply[128];
     fail_bind = true;
     assert(switch_to(USB_FUNC_GREETER) != 0);
-    ctl_handler(NULL, "status", reply, sizeof(reply));
+    ctl_handler(-1, "status", reply, sizeof(reply));
     assert(strstr(reply, "state=RETRYING func=-"));
     fail_bind = false;
     open_manual_menu();
@@ -136,19 +135,19 @@ static void check_recovery(void) {
     retry_greeter(M.retry_at_ms);
     assert(M.current == USB_FUNC_GREETER && !M.retry_at_ms && !M.retry_delay_ms);
 
-    ctl_handler(NULL, "none", reply, sizeof(reply));
+    ctl_handler(-1, "none", reply, sizeof(reply));
     fail_init = true;
-    ctl_handler(NULL, "resume", reply, sizeof(reply));
+    ctl_handler(-1, "resume", reply, sizeof(reply));
     assert(M.retry_at_ms && M.retry_delay_ms == 2000);
-    ctl_handler(NULL, "menu", reply, sizeof(reply));
+    ctl_handler(-1, "menu", reply, sizeof(reply));
     assert(strcmp(reply, "ERR gadget unavailable") == 0);
-    ctl_handler(NULL, "none", reply, sizeof(reply));
+    ctl_handler(-1, "none", reply, sizeof(reply));
     fail_init = false;
     retry_greeter(INT64_MAX);
-    ctl_handler(NULL, "menu", reply, sizeof(reply));
+    ctl_handler(-1, "menu", reply, sizeof(reply));
     assert(strcmp(reply, "ERR gadget unavailable") == 0 && M.current < 0);
     assert(strcmp(state_name(), "NONE") == 0);
-    ctl_handler(NULL, "resume", reply, sizeof(reply));
+    ctl_handler(-1, "resume", reply, sizeof(reply));
     assert(strcmp(reply, "OK") == 0 && M.current == USB_FUNC_GREETER);
 }
 
@@ -157,7 +156,7 @@ static void check_display(void) {
     M.display_fd = open(DISPLAY_LOCK, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     assert(M.display_fd >= 0);
     assert(switch_to(USB_FUNC_EPASS) == 0);
-    ctl_handler(NULL, "display", reply, sizeof(reply));
+    ctl_handler(-1, "display", reply, sizeof(reply));
     assert(strncmp(reply, "ERR", 3) == 0 && M.current == USB_FUNC_EPASS);
 
     int ready[2];
@@ -174,10 +173,10 @@ static void check_display(void) {
     close(ready[1]);
     assert(read(ready[0], reply, 1) == 1);
     close(ready[0]);
-    ctl_handler(NULL, "display", reply, sizeof(reply));
+    ctl_handler(-1, "display", reply, sizeof(reply));
     assert(strcmp(reply, "OK") == 0 && M.current < 0);
     for (int i = 0; i < 10; ++i) reclaim_display();
-    ctl_handler(NULL, "resume", reply, sizeof(reply));
+    ctl_handler(-1, "resume", reply, sizeof(reply));
     assert(strncmp(reply, "ERR", 3) == 0 && cleanups == 0);
     assert(strcmp(state_name(), "DISPLAY") == 0);
     assert(kill(owner, SIGKILL) == 0 && waitpid(owner, NULL, 0) == owner);
@@ -293,74 +292,122 @@ static void check_fido_unplug(void) {
     assert(unlink(BMC_STATUS_PATH) == 0);
 }
 
-static void check_ble(void) {
+static int start_plugin(const char *name, int *lock) {
+    int ctl[2];
+    char cmd[64], reply[128];
+    *lock = open(USB_PLUGIN_LOCK, O_RDWR);
+    assert(*lock >= 0 && !flock(*lock, LOCK_EX | LOCK_NB));
+    assert(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, ctl));
+    snprintf(cmd, sizeof(cmd), "acquire %s", name);
+    ctl_handler(ctl[0], cmd, reply, sizeof(reply));
+    close(ctl[0]);
+    assert(!strcmp(reply, "OK"));
+    assert(M.current == -1 && M.connected && !strcmp(M.plugin, name));
+    assert(!M.gadget_ready && !M.loss_pending && !M.handoff_until);
+    return ctl[1];
+}
+
+static void expect_stop(int ctl) {
+    char msg[16];
+    assert(recv(ctl, msg, sizeof(msg), MSG_DONTWAIT) == 4 && !memcmp(msg, "stop", 4));
+}
+
+static void check_plugins(void) {
     char reply[128];
+    fail_mtp = false;
     assert(M.current == USB_FUNC_EPASS && M.preferred == UIX_USB_CHOICE_EPASS);
-    assert(!choice_available(UIX_USB_CHOICE_BLE));
-    ctl_handler(NULL, "select ble", reply, sizeof(reply));
+    M.plugin_lock = open(USB_PLUGIN_LOCK, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    assert(M.plugin_lock >= 0);
+    ctl_handler(-1, "select ble", reply, sizeof(reply));
     assert(!strncmp(reply, "ERR", 3) && M.current == USB_FUNC_EPASS);
-    int fd = open(BMC_HCI_PATH, O_CREAT | O_RDWR, 0600);
-    assert(fd >= 0 && !close(fd));
-    assert(resume_greeter() == 0 && !choice_available(UIX_USB_CHOICE_BLE));
-    ctl_handler(NULL, "select ble", reply, sizeof(reply));
+    ctl_handler(-1, "acquire ble", reply, sizeof(reply));
+    assert(!strncmp(reply, "ERR", 3) && M.current == USB_FUNC_EPASS);
+    const char *invalid[] = { "", "0usb", "AB", "bad id", "epass", "mtp", "fido",
+                              "greeter", "charge", "none", "../file", "a1234567890123456789012345678901" };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i)
+        assert(!plugin_id_valid(invalid[i]));
+    assert(plugin_id_valid("a_1-b") && plugin_id_valid("a123456789012345678901234567890"));
+    int lock;
+    int ctl = start_plugin("ble", &lock);
+    int before = bind_count;
+    ctl_handler(-1, "status", reply, sizeof(reply));
+    assert(strstr(reply, "func=ble suspended=0 preferred=epass plugin=1"));
+    ctl_handler(-1, "acquire display", reply, sizeof(reply));
     assert(!strncmp(reply, "ERR", 3));
-
-    bus(UF_EVT_ENABLE);
-    try_ask();
-    assert(menu_options == (31 | UIX_USB_SELECT_CONNECTED | mode_bit(UIX_USB_CHOICE_EPASS)));
-    answer(UIX_CONFIRMED, UIX_USB_CHOICE_BLE);
-    assert(M.current == USB_FUNC_BLE && prepared.bluetooth);
-    assert(M.preferred == UIX_USB_CHOICE_EPASS);
-    M.preferred = UIX_USB_CHOICE_COUNT;
-    load_preference();
-    assert(M.preferred == UIX_USB_CHOICE_EPASS);
-    bus(UF_EVT_ENABLE);
-    ctl_handler(NULL, "status", reply, sizeof(reply));
-    assert(strstr(reply, "func=ble suspended=0 preferred=epass"));
+    ctl_handler(-1, "display", reply, sizeof(reply));
+    assert(!strncmp(reply, "ERR", 3));
     open_manual_menu();
-    assert(menu_options & mode_bit(UIX_USB_CHOICE_BLE));
-    answer(UIX_DENIED, 0);
-    bus(UF_EVT_SUSPEND);
-    on_loss_timeout();
-    frame_number = 7;
-    power_status("Not charging");
-    for (int ms = 0; ms <= 12000; ms += 500) check_bus_frames(ms);
-    assert(M.current == USB_FUNC_BLE && M.connected);
-    bus(UF_EVT_RESUME);
-    assert(!M.loss_pending);
-    power_status("Discharging");
-    for (int ms = 0; ms <= 7000; ms += 500) check_bus_frames(ms);
-    assert(M.current == USB_FUNC_GREETER && !M.connected && !prepared.bluetooth);
-    frame_number = -1;
-    assert(unlink(BMC_STATUS_PATH) == 0);
+    assert(menu_options == (15 | UIX_USB_SELECT_MANUAL | UIX_USB_SELECT_PLUGINS |
+                            UIX_USB_SELECT_CONNECTED));
+    answer(UIX_CONFIRMED, UIX_USB_CHOICE_MTP);
+    expect_stop(ctl);
+    reclaim_plugin();
+    assert(bind_count == before && M.preferred == UIX_USB_CHOICE_EPASS);
+    close(ctl);
+    close(lock);
+    reclaim_plugin();
+    assert(M.current == USB_FUNC_MTP && M.preferred == UIX_USB_CHOICE_MTP);
+    bus(UF_EVT_ENABLE);
 
-    bus(UF_EVT_ENABLE);
-    assert(M.current == USB_FUNC_EPASS);
-    ctl_handler(NULL, "select ble", reply, sizeof(reply));
-    assert(!strcmp(reply, "OK") && M.current == USB_FUNC_BLE);
-    bus(UF_EVT_FATAL); /* Old BMC refuses OPEN. */
-    assert(M.current == USB_FUNC_GREETER && !M.connected && !prepared.bluetooth);
-    bus(UF_EVT_ENABLE);
-    try_ask();
-    assert(menu_options & UIX_USB_SELECT_BLE_FAILED);
-    answer(UIX_CONFIRMED, UIX_USB_CHOICE_BLE);
-    bus(UF_EVT_ENABLE);
-    bus(UF_EVT_DISABLE);
-    assert(M.current == USB_FUNC_GREETER && !M.connected && !prepared.bluetooth);
-    bus(UF_EVT_ENABLE);
-    try_ask();
-    assert(!(menu_options & UIX_USB_SELECT_BLE_FAILED) && M.current == USB_FUNC_EPASS);
-    answer(UIX_CONFIRMED, UIX_USB_CHOICE_BLE);
-    bus(UF_EVT_ENABLE);
+    ctl = start_plugin("ble", &lock);
     open_manual_menu();
-    answer(UIX_CONFIRMED, UIX_USB_CHOICE_EPASS);
-    assert(M.current == USB_FUNC_EPASS && !prepared.bluetooth);
+    before = bind_count;
+    int cancels = cancel_count;
+    ctl_handler(-1, "release", reply, sizeof(reply));
+    assert(!strcmp(reply, "OK"));
+    expect_stop(ctl);
+    close(ctl);
+    close(lock);
+    reclaim_plugin();
+    assert(M.handoff_until && M.ask_session && cancel_count == cancels && bind_count == before);
+    ctl_handler(-1, "status", reply, sizeof(reply));
+    assert(strstr(reply, "state=HANDOFF") && strstr(reply, "plugin=0"));
+    ctl = start_plugin("display", &lock);
+    answer(UIX_CANCELLED, 0);
+    close(ctl); /* usbaioctl exits before the foreground renderer. */
+    plugin_message();
+    assert(M.plugin_ctl == -1);
+    reclaim_plugin();
+    assert(bind_count == before && !strcmp(M.plugin, "display"));
+    M.plugin[0] = '\0';
+    recover_owner(); /* Restart while the renderer still owns its lock. */
+    assert(!strcmp(M.plugin, "display") && bind_count == before);
+    close(lock);
+    cleanup_busy = true;
+    reclaim_plugin();
+    assert(bind_count == before);
+    cleanup_busy = false;
+    reclaim_plugin();
+    assert(M.current == USB_FUNC_GREETER && !M.connected && !M.plugin[0]);
+    bus(UF_EVT_ENABLE);
+    assert(M.current == USB_FUNC_MTP);
+    for (int i = 0; i < 2; ++i) {
+        ctl = start_plugin(i ? "other" : "ble", &lock);
+        assert(write(ctl, "failed", 6) == 6);
+        close(ctl);
+        close(lock);
+        reclaim_plugin();
+        bus(UF_EVT_ENABLE);
+        try_ask();
+        assert(menu_options & (i ? UIX_USB_SELECT_PLUGIN_FAILED : UIX_USB_SELECT_BLE_FAILED));
+        answer(UIX_DENIED, 0);
+        assert(!M.plugin_failure && M.current == USB_FUNC_MTP);
+    }
+    ctl = start_plugin("ble", &lock);
+    ctl_handler(-1, "select epass", reply, sizeof(reply));
+    assert(!strcmp(reply, "OK"));
+    expect_stop(ctl);
+    close(ctl);
+    close(lock);
+    reclaim_plugin();
+    assert(M.current == USB_FUNC_EPASS && M.preferred == UIX_USB_CHOICE_MTP);
+    close(M.plugin_lock);
+    assert(!unlink(USB_PLUGIN_LOCK));
     FILE *f = fopen(USB_MODE_PATH, "w");
     assert(f && fprintf(f, "ble\n") > 0 && !fclose(f));
     M.preferred = UIX_USB_CHOICE_COUNT;
     load_preference();
     assert(M.preferred == UIX_USB_CHOICE_COUNT);
-    assert(unlink(BMC_HCI_PATH) == 0);
 }
 
 int main(void) {
@@ -382,7 +429,7 @@ int main(void) {
     bus(UF_EVT_ENABLE);
     assert(M.ask_requested && M.current == USB_FUNC_GREETER);
     try_ask();
-    assert(menu_options == (15 | UIX_USB_SELECT_CONNECTED) && menu_timeout == 60000);
+    assert(menu_options == (15 | UIX_USB_SELECT_PLUGINS | UIX_USB_SELECT_CONNECTED) && menu_timeout == 60000);
     answer(UIX_CONFIRMED, UIX_USB_CHOICE_EPASS);
     assert(M.current == USB_FUNC_EPASS && M.preferred == UIX_USB_CHOICE_EPASS);
     M.preferred = UIX_USB_CHOICE_COUNT;
@@ -405,7 +452,7 @@ int main(void) {
     bus(UF_EVT_ENABLE);
     assert(M.ask_requested && M.current == USB_FUNC_EPASS);
     try_ask();
-    assert(menu_options == (15 | UIX_USB_SELECT_CONNECTED | mode_bit(UIX_USB_CHOICE_EPASS)) &&
+    assert(menu_options == (15 | UIX_USB_SELECT_PLUGINS | UIX_USB_SELECT_CONNECTED | mode_bit(UIX_USB_CHOICE_EPASS)) &&
            menu_timeout == 30000);
     int before = bind_count;
     answer(UIX_TIMEOUT, 0);
@@ -424,7 +471,7 @@ int main(void) {
     assert(bind_count == before && M.preferred == UIX_USB_CHOICE_CHARGE_ONLY);
     bus(UF_EVT_ENABLE);
     try_ask();
-    assert(menu_options == (15 | UIX_USB_SELECT_CONNECTED | mode_bit(UIX_USB_CHOICE_CHARGE_ONLY)));
+    assert(menu_options == (15 | UIX_USB_SELECT_PLUGINS | UIX_USB_SELECT_CONNECTED | mode_bit(UIX_USB_CHOICE_CHARGE_ONLY)));
     bus(UF_EVT_DISABLE);
     on_loss_timeout();
     assert(cancel_count == 1 && !M.connected && !M.ask_session);
@@ -467,7 +514,7 @@ int main(void) {
     assert(!M.connected && M.current == USB_FUNC_GREETER);
     bus(UF_EVT_ENABLE);
     assert(M.connected && M.ask_requested && M.current == USB_FUNC_EPASS);
-    check_ble();
+    check_plugins();
     assert(unlink(USB_MODE_PATH) == 0 && chdir("/") == 0 && rmdir(workdir) == 0);
     close(M.timerfd);
     puts("PASS: USB mode persistence, BLE takeover, suspend and unplug, reconnect, debounce, menu, fallback and display recovery");

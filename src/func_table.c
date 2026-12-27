@@ -3,7 +3,6 @@
 #include "funcs/epass/epass_module.h"
 #include "funcs/mtp/mtp_module.h"
 #include "funcs/fido/fido_module.h"
-#include "funcs/ble/ble_module.h"
 #include <string.h>
 
 const usb_func_ops_t *usb_func_table[USB_FUNC_COUNT] = {
@@ -11,7 +10,6 @@ const usb_func_ops_t *usb_func_table[USB_FUNC_COUNT] = {
     [USB_FUNC_MTP] = &mtp_ops,
     [USB_FUNC_EPASS] = &epass_ops,
     [USB_FUNC_FIDO] = &fido_ops,
-    [USB_FUNC_BLE] = &ble_ops,
 };
 
 const usb_func_ops_t *usb_func_by_name(const char *name, usb_func_id_t *out_id) {

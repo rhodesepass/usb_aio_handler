@@ -1,7 +1,7 @@
 #include "manager.h"
 #include "aio_log.h"
 #include "ctl_sock.h"
-#include "funcs/ble/ble_module.h"
+#include "usb_plugin.h"
 #include "gadget.h"
 #include "ui_ipc.h"
 #include "usb_func.h"
@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/socket.h>
 #include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
@@ -33,6 +34,7 @@
 #define POWER_LOSS_CONFIRM_MS 4500
 #define RETRY_MIN_MS 2000
 #define RETRY_MAX_MS 30000
+#define PLUGIN_HANDOFF_MS 5000
 #ifndef DISPLAY_LOCK
 #define DISPLAY_LOCK "/run/epass-usb-display.lock"
 #endif
@@ -42,8 +44,9 @@ static const usb_func_id_t choice_func[] = {
     [UIX_USB_CHOICE_EPASS] = USB_FUNC_EPASS,
     [UIX_USB_CHOICE_FIDO] = USB_FUNC_FIDO,
     [UIX_USB_CHOICE_CHARGE_ONLY] = USB_FUNC_GREETER,
-    [UIX_USB_CHOICE_BLE] = USB_FUNC_BLE,
 };
+
+enum { PLUGIN_RESTORE = -1, PLUGIN_HANDOFF = -2 };
 
 typedef struct {
     uint32_t gen;
@@ -68,8 +71,12 @@ static struct {
     bool display;
     usb_func_id_t after_display;
     bool connected;
-    bool ble_enabled;
-    bool ble_failed;
+    int plugin_lock, plugin_ctl;
+    char plugin[USB_PLUGIN_ID_SIZE];
+    int after_plugin; /* usb_func_id_t or PLUGIN_* */
+    uint32_t plugin_choice; /* only persist after a successful switch */
+    uint32_t plugin_failure;
+    int64_t handoff_until;
     bool quick_start;
     int last_frame;
     int64_t frame_changed_ms;
@@ -84,10 +91,12 @@ static struct {
     int64_t next_ask_ms; /* drm 未就绪/冲突时的重试节流 */
 } M = { .current = -1, .last_frame = -1, .preferred = UIX_USB_CHOICE_COUNT,
         .evt_pipe = { -1, -1 }, .ctl_fd = -1, .timerfd = -1,
-        .ui = { .fd = -1 } };
+        .plugin_lock = -1, .plugin_ctl = -1, .ui = { .fd = -1 } };
 
 static const char *state_name(void) {
     if (M.display) return "DISPLAY";
+    if (M.plugin[0]) return "PLUGIN";
+    if (M.handoff_until) return "HANDOFF";
     if (M.retry_at_ms) return "RETRYING";
     if (M.ask_session) return "ASKING";
     if (M.current < 0) return "NONE";
@@ -141,10 +150,6 @@ static void end_ask(bool cancel_remote) {
 }
 
 static bool choice_available(uint32_t choice) {
-    if (choice == UIX_USB_CHOICE_BLE &&
-        (!M.connected || (M.loss_pending && M.current != USB_FUNC_BLE) ||
-         access(BMC_HCI_PATH, R_OK | W_OK) != 0))
-        return false;
     return choice < UIX_USB_CHOICE_COUNT && usb_func_table[choice_func[choice]];
 }
 
@@ -162,8 +167,7 @@ static void load_preference(void) {
     if (fgets(line, sizeof(line), f)) {
         line[strcspn(line, "\r\n")] = '\0';
         for (uint32_t choice = 0; choice < UIX_USB_CHOICE_COUNT; ++choice) {
-            if (choice != UIX_USB_CHOICE_BLE && choice_available(choice) &&
-                strcmp(line, choice_name(choice)) == 0) {
+            if (choice_available(choice) && strcmp(line, choice_name(choice)) == 0) {
                 M.preferred = choice;
                 break;
             }
@@ -173,8 +177,7 @@ static void load_preference(void) {
 }
 
 static void remember_choice(uint32_t choice) {
-    /* PC 接管后手机不能连回本机，必须每次接线重新选择。 */
-    if (choice == UIX_USB_CHOICE_BLE || M.preferred == choice) return;
+    if (M.preferred == choice) return;
     FILE *f = fopen(USB_MODE_TEMP, "w");
     if (!f) {
         log_error("usb mode: open: %s", strerror(errno));
@@ -208,7 +211,7 @@ static uint32_t current_choice(void) {
 static uint32_t usb_select_options(uint32_t current) {
     uint32_t options = M.ask_manual ? UIX_USB_SELECT_MANUAL : 0;
     if (M.connected) options |= UIX_USB_SELECT_CONNECTED;
-    if (M.ble_failed) options |= UIX_USB_SELECT_BLE_FAILED;
+    options |= UIX_USB_SELECT_PLUGINS | M.plugin_failure;
     for (uint32_t choice = 0; choice < UIX_USB_CHOICE_COUNT; ++choice)
         if (choice_available(choice)) options |= 1u << choice;
     if (choice_available(current)) options |= 1u << (current + UIX_USB_CURRENT_SHIFT);
@@ -227,7 +230,7 @@ static void try_ask(void) {
     uint32_t timeout_ms = M.ask_manual || current == UIX_USB_CHOICE_COUNT ? 60000 : 30000;
     int rc = ui_ipc_usb_select_start(&M.ui, usb_select_options(current), timeout_ms, &M.ask_session);
     if (rc == 0) {
-        M.ble_failed = false;
+        M.plugin_failure = 0;
         log_info("ask: UI session %u started", M.ask_session);
     } else {
         /* -2 = 屏上已有别的弹窗，稍后重试；其他失败同样节流重试 */
@@ -237,6 +240,7 @@ static void try_ask(void) {
 }
 
 static int switch_to(usb_func_id_t id);
+static int request_plugin_stop(int target, uint32_t choice);
 
 static int apply_choice(uint32_t choice) {
     usb_func_id_t id = choice_func[choice];
@@ -254,9 +258,12 @@ static void on_ask_result(void) {
     if (state == UIX_PENDING) return;
 
     end_ask(false); /* 终态已被取走，drm 侧会话已释放 */
-    if (state == UIX_CONFIRMED && choice_available(choice) &&
-        (!M.connected || apply_choice(choice) == 0))
-        remember_choice(choice);
+    if (state != UIX_CONFIRMED || !choice_available(choice)) return;
+    if (M.plugin[0]) {
+        request_plugin_stop(choice_func[choice], choice);
+        return;
+    }
+    if (!M.connected || apply_choice(choice) == 0) remember_choice(choice);
 }
 
 /* ---- 切换 ---- */
@@ -274,6 +281,8 @@ static void stop_current(void) {
 }
 
 static int switch_to(usb_func_id_t id) {
+    if (M.plugin[0]) return -1;
+    M.handoff_until = 0;
     const usb_func_ops_t *ops = usb_func_table[id];
     if (!ops) {
         log_error("switch: func %d not compiled in", id);
@@ -293,7 +302,6 @@ static int switch_to(usb_func_id_t id) {
         .product = ops->product,
         .id_product = ops->id_product,
         .os_desc = ops->needs_os_desc,
-        .bluetooth = id == USB_FUNC_BLE,
     };
     if (id == USB_FUNC_GREETER && M.quick_start) {
         cfg.product = "ePass Quick Start";
@@ -312,7 +320,6 @@ static int switch_to(usb_func_id_t id) {
         goto fail;
     }
     M.current = (int)id;
-    M.ble_enabled = false;
     M.retry_at_ms = 0;
     M.retry_delay_ms = 0;
     log_info("switch: %s up", ops->name);
@@ -324,10 +331,6 @@ fail:
     M.gadget_ready = false;
     if (id != USB_FUNC_GREETER) {
         log_info("switch: falling back to greeter");
-        if (id == USB_FUNC_BLE) {
-            M.ble_failed = true;
-            M.connected = false;
-        }
         switch_to(USB_FUNC_GREETER);
         return -1;
     }
@@ -371,15 +374,8 @@ static void on_func_event(const evt_msg_t *m) {
     log_info("evt: %s from %s (state=%s)", en[m->evt], usb_func_table[m->id]->name,
              state_name());
 
-    if (m->id == USB_FUNC_BLE && (m->evt == UF_EVT_DISABLE || m->evt == UF_EVT_FATAL)) {
-        /* 断开后不能把已借出的控制器交给下一台主机。 */
-        if (m->evt == UF_EVT_FATAL && !M.ble_enabled) M.ble_failed = true;
-        resume_greeter();
-        return;
-    }
     switch ((usb_func_event_t)m->evt) {
         case UF_EVT_ENABLE:
-            if (m->id == USB_FUNC_BLE) M.ble_enabled = true;
             disarm_loss_timer();
             /* 主动切换功能也会重新枚举，本次插入只询问一次。 */
             if (!M.connected) {
@@ -412,14 +408,9 @@ static void link_lost(void) {
     if (M.current != USB_FUNC_GREETER) switch_to(USB_FUNC_GREETER);
 }
 
-static bool needs_power_confirmation(void) {
-    /* HID 和 btusb 空闲时都可能选择性挂起并停止发送帧。 */
-    return M.current == USB_FUNC_FIDO || M.current == USB_FUNC_BLE;
-}
-
 static void on_loss_timeout(void) {
     if (!M.loss_pending) return;
-    if (needs_power_confirmation()) {
+    if (M.current == USB_FUNC_FIDO) {
         M.loss_expired = true;
         return;
     }
@@ -449,7 +440,7 @@ static void check_bus_frames(int64_t now) {
     M.next_frame_ms = now + USB_FRAME_SAMPLE_MS;
     /* MUSB can leave the gadget configured until the host resets it on replug. */
     bool stalled = frame >= 0 && now - M.frame_changed_ms >= M.suspend_timeout_ms;
-    if (needs_power_confirmation()) {
+    if (M.current == USB_FUNC_FIDO) {
         /* 外电仍在或状态未知时，保留端点并继续复查。 */
         if ((!M.loss_expired && !stalled) || !bmc_discharging()) {
             M.discharge_deadline_ms = 0;
@@ -467,9 +458,9 @@ static void check_bus_frames(int64_t now) {
     link_lost();
 }
 
-static bool display_locked(void) {
-    if (flock(M.display_fd, LOCK_EX | LOCK_NB) == 0) {
-        flock(M.display_fd, LOCK_UN);
+static bool lock_held(int fd) {
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+        flock(fd, LOCK_UN);
         return false;
     }
     return errno == EWOULDBLOCK;
@@ -485,20 +476,118 @@ static void reclaim_display(void) {
     flock(M.display_fd, LOCK_UN);
 }
 
+static bool plugin_id_valid(const char *id) {
+    size_t len = strlen(id);
+    if (!len || len >= USB_PLUGIN_ID_SIZE || *id < 'a' || *id > 'z' ||
+        strspn(id, "abcdefghijklmnopqrstuvwxyz0123456789_-") != len) return false;
+    return !usb_func_by_name(id, NULL) && strcmp(id, "charge") && strcmp(id, "none");
+}
+
+static int acquire_plugin(int cfd, const char *id) {
+    if (!M.connected || M.quick_start || M.plugin[0] || !plugin_id_valid(id) ||
+        (M.current < 0 && !M.handoff_until) || !lock_held(M.plugin_lock)) return -1;
+    int ctl = fcntl(cfd, F_DUPFD_CLOEXEC, 0);
+    if (ctl < 0) return -1;
+    /* Retain the id across a manager restart. The flock, never the file
+     * contents or a socket disconnect, is the source of UDC ownership. */
+    size_t len = strlen(id);
+    if (ftruncate(M.plugin_lock, 0) || pwrite(M.plugin_lock, id, len, 0) != (ssize_t)len) {
+        close(ctl);
+        return -1;
+    }
+    if (!M.ask_session) end_ask(false);
+    stop_current();
+    disarm_loss_timer();
+    gadget_teardown_all();
+    M.gadget_ready = false;
+    M.handoff_until = 0;
+    M.plugin_ctl = ctl;
+    M.after_plugin = PLUGIN_RESTORE;
+    M.plugin_choice = UIX_USB_CHOICE_COUNT;
+    memcpy(M.plugin, id, len + 1);
+    return 0;
+}
+
+static int request_plugin_stop(int target, uint32_t choice) {
+    if (M.plugin_ctl < 0 ||
+        send(M.plugin_ctl, "stop", 4, MSG_NOSIGNAL | MSG_DONTWAIT) != 4) return -1;
+    M.after_plugin = target;
+    M.plugin_choice = choice;
+    return 0;
+}
+
+static void plugin_message(void) {
+    char msg[32];
+    ssize_t n = recv(M.plugin_ctl, msg, sizeof(msg), MSG_DONTWAIT);
+    if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
+    if (n == 6 && !memcmp(msg, "failed", 6)) {
+        M.plugin_failure = !strcmp(M.plugin, "ble") ? UIX_USB_SELECT_BLE_FAILED
+                                                  : UIX_USB_SELECT_PLUGIN_FAILED;
+    }
+    if (n <= 0) {
+        close(M.plugin_ctl);
+        M.plugin_ctl = -1;
+    }
+}
+
+static void reclaim_plugin(void) {
+    if (!M.plugin[0] || flock(M.plugin_lock, LOCK_EX | LOCK_NB)) return;
+    /* The last message may be queued even if the process has already exited. */
+    if (M.plugin_ctl >= 0) plugin_message();
+    if (gadget_cleanup_display() != 0) goto unlock;
+    gadget_teardown_all();
+    if (M.plugin_ctl >= 0) close(M.plugin_ctl);
+    M.plugin_ctl = -1;
+    M.plugin[0] = '\0';
+    if (M.after_plugin == PLUGIN_HANDOFF) {
+        /* The existing DRM session starts the next process and returns
+         * UIX_CANCELLED. Avoid cancelling it or enumerating in between. */
+        M.handoff_until = now_ms() + PLUGIN_HANDOFF_MS;
+    } else if (M.after_plugin == PLUGIN_RESTORE) {
+        resume_greeter();
+    } else if (switch_to((usb_func_id_t)M.after_plugin) == 0 &&
+               choice_available(M.plugin_choice)) {
+        remember_choice(M.plugin_choice);
+    }
+unlock:
+    flock(M.plugin_lock, LOCK_UN);
+}
+
+static void recover_owner(void) {
+    if (lock_held(M.plugin_lock)) {
+        char id[USB_PLUGIN_ID_SIZE] = { 0 };
+        if (pread(M.plugin_lock, id, sizeof(id) - 1, 0) <= 0 || !plugin_id_valid(id))
+            strcpy(id, "unknown");
+        strcpy(M.plugin, id);
+        M.after_plugin = PLUGIN_RESTORE;
+        M.connected = true;
+        return;
+    }
+    M.display = true;
+    M.after_display = USB_FUNC_GREETER;
+    reclaim_display();
+}
+
 /* ---- ctl 命令 ---- */
-static void ctl_handler(void *ctx, const char *cmd, char *reply, size_t cap) {
-    (void)ctx;
+static void ctl_handler(int cfd, const char *cmd, char *reply, size_t cap) {
     if (strcmp(cmd, "status") != 0) log_info("ctl: '%s'", cmd);
     if (strcmp(cmd, "status") == 0) {
         const char *fn = M.current >= 0 ? usb_func_table[M.current]->name : "-";
-        snprintf(reply, cap, "OK state=%s func=%s suspended=%d preferred=%s",
+        if (M.plugin[0]) fn = M.plugin;
+        snprintf(reply, cap, "OK state=%s func=%s suspended=%d preferred=%s plugin=%d",
                  state_name(), fn, M.loss_pending ? 1 : 0,
-                 choice_available(M.preferred) ? choice_name(M.preferred) : "-");
+                 choice_available(M.preferred) ? choice_name(M.preferred) : "-", !!M.plugin[0]);
     } else if (M.display) {
         snprintf(reply, cap, "ERR display busy");
+    } else if (!strncmp(cmd, "acquire ", 8)) {
+        snprintf(reply, cap, acquire_plugin(cfd, cmd + 8) == 0 ? "OK" : "ERR plugin unavailable");
+    } else if (!strcmp(cmd, "release")) {
+        int target = M.ask_session ? PLUGIN_HANDOFF : PLUGIN_RESTORE;
+        int rc = M.plugin[0] ? request_plugin_stop(target, UIX_USB_CHOICE_COUNT) : 0;
+        snprintf(reply, cap, rc == 0 ? "OK" : "ERR plugin busy");
     } else if (strcmp(cmd, "menu") == 0) {
         if (M.retry_at_ms) switch_to(USB_FUNC_GREETER);
-        if (M.current < 0) {
+        if (M.current < 0 && !M.plugin[0]) {
             snprintf(reply, cap, "ERR gadget unavailable");
             return;
         }
@@ -507,30 +596,35 @@ static void ctl_handler(void *ctx, const char *cmd, char *reply, size_t cap) {
         M.next_ask_ms = 0;
         snprintf(reply, cap, "OK");
     } else if (strcmp(cmd, "greeter") == 0 || strcmp(cmd, "resume") == 0) {
-        snprintf(reply, cap, resume_greeter() == 0 ? "OK" : "ERR switch failed");
+        int rc = M.plugin[0] ? request_plugin_stop(PLUGIN_RESTORE, UIX_USB_CHOICE_COUNT)
+                             : resume_greeter();
+        snprintf(reply, cap, rc == 0 ? "OK" : "ERR switch failed");
     } else if (strncmp(cmd, "select ", 7) == 0) {
         usb_func_id_t id;
         if (!usb_func_by_name(cmd + 7, &id)) {
             snprintf(reply, cap, "ERR unknown/uncompiled func '%s'", cmd + 7);
-        } else if (id == USB_FUNC_BLE && !choice_available(UIX_USB_CHOICE_BLE)) {
-            snprintf(reply, cap, "ERR BLE requires a USB host and BMC HCI");
         } else {
             end_ask(true);
-            snprintf(reply, cap, switch_to(id) == 0 ? "OK" : "ERR switch failed");
+            int rc = M.plugin[0] ? request_plugin_stop(id, UIX_USB_CHOICE_COUNT) : switch_to(id);
+            snprintf(reply, cap, rc == 0 ? "OK" : "ERR switch failed");
         }
     } else if (strcmp(cmd, "none") == 0 || strcmp(cmd, "display") == 0) {
+        if (M.plugin[0]) {
+            snprintf(reply, cap, "ERR plugin busy");
+            return;
+        }
         if (strcmp(cmd, "display") == 0) {
-            if ((M.current < 0 && !M.retry_at_ms) || !display_locked()) {
+            if ((M.current < 0 && !M.retry_at_ms) || !lock_held(M.display_fd)) {
                 snprintf(reply, cap, "ERR display unavailable");
                 return;
             }
-            M.after_display = M.current < 0 || M.current == USB_FUNC_BLE
-                              ? USB_FUNC_GREETER : (usb_func_id_t)M.current;
+            M.after_display = M.current < 0 ? USB_FUNC_GREETER : (usb_func_id_t)M.current;
             M.display = true;
         }
         /* 外接串口在 Host 模式下独占控制器，直到显式 resume/select。 */
         M.retry_at_ms = 0;
         M.retry_delay_ms = 0;
+        M.handoff_until = 0;
         end_ask(true);
         stop_current();
         gadget_teardown_all();
@@ -539,7 +633,7 @@ static void ctl_handler(void *ctx, const char *cmd, char *reply, size_t cap) {
         disarm_loss_timer();
         snprintf(reply, cap, "OK");
     } else {
-        snprintf(reply, cap, "ERR usage: status|menu|greeter|select <func>|display|none|resume");
+        snprintf(reply, cap, "ERR usage: status|menu|greeter|select <func>|acquire <id>|release|display|none|resume");
     }
 }
 
@@ -553,23 +647,24 @@ int manager_run(const manager_cfg_t *cfg) {
     if (M.timerfd < 0) return -1;
     M.display_fd = open(DISPLAY_LOCK, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (M.display_fd < 0) return -1;
+    M.plugin_lock = open(USB_PLUGIN_LOCK, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (M.plugin_lock < 0) return -1;
     M.ctl_fd = ctl_sock_open();
     if (M.ctl_fd < 0) return -1;
 
     update_quick_start();
     /* 服务重启时，副屏可能仍在运行，也可能只留下未解绑的 gadget。 */
-    M.display = true;
-    M.after_display = USB_FUNC_GREETER;
-    reclaim_display();
+    recover_owner();
 
     while (!M.stop) {
-        struct pollfd pfds[3] = {
+        struct pollfd pfds[4] = {
             { .fd = M.evt_pipe[0], .events = POLLIN },
             { .fd = M.ctl_fd, .events = POLLIN },
             { .fd = M.timerfd, .events = POLLIN },
+            { .fd = M.plugin_ctl, .events = POLLIN },
         };
         /* ASKING 态 200ms 轮询 UI 结果；其余 500ms 心跳 */
-        int pr = poll(pfds, 3, M.ask_session ? 200 : 500);
+        int pr = poll(pfds, 4, M.plugin[0] ? 100 : M.ask_session ? 200 : 500);
         if (pr < 0) {
             if (errno == EINTR) continue;
             log_error("manager: poll: %s", strerror(errno));
@@ -582,8 +677,11 @@ int manager_run(const manager_cfg_t *cfg) {
                 on_func_event(&m);
         }
         reclaim_display();
+        if (pfds[3].revents) plugin_message();
+        reclaim_plugin();
+        if (M.handoff_until && now_ms() >= M.handoff_until) resume_greeter();
         if (pfds[1].revents & POLLIN)
-            ctl_sock_process(M.ctl_fd, ctl_handler, NULL);
+            ctl_sock_process(M.ctl_fd, ctl_handler);
         if (pfds[2].revents & POLLIN) {
             uint64_t exp;
             if (read(M.timerfd, &exp, sizeof(exp)) == sizeof(exp))
@@ -591,6 +689,7 @@ int manager_run(const manager_cfg_t *cfg) {
         }
         retry_greeter(now_ms());
         check_bus_frames(now_ms());
+        if (M.handoff_until || (M.plugin[0] && M.after_plugin == PLUGIN_HANDOFF)) continue;
         if (M.ask_session) {
             on_ask_result();
         } else if (M.ask_requested && (M.ask_manual || !M.loss_pending)) {
@@ -601,7 +700,9 @@ int manager_run(const manager_cfg_t *cfg) {
     log_info("manager: shutting down");
     end_ask(true);
     stop_current();
-    gadget_teardown_all();
+    if (!M.plugin[0]) gadget_teardown_all();
+    if (M.plugin_ctl >= 0) close(M.plugin_ctl);
+    close(M.plugin_lock);
     ctl_sock_close(M.ctl_fd);
     close(M.display_fd);
     close(M.timerfd);

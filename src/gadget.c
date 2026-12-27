@@ -113,6 +113,7 @@ static void remove_known_residue(void) {
     remove_function("ffs.epass", "/dev/ffs-epass");
     remove_function("ffs.fido", "/dev/ffs-fido");
     remove_function("ffs.ble", "/dev/ffs-ble");
+    remove_function("ffs.plugin", "/dev/ffs-plugin");
     remove_function("acm.usb0", NULL);
     remove_function("rndis.usb0", NULL);
 }
