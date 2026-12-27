@@ -1,6 +1,6 @@
 ## 分支与提交
 
-**`usb_aio_handler` 的 ePass Next 开发、提交和推送统一使用 `dev/eprv/fix`。** 此例外适用于该仓库的所有工作树，优先于通用分支命名规则。禁止创建或推送 `dev/epn/fix`，也不得将现有分支改为该名称。提交和推送前运行 `git status -sb`，确认本地 `dev/eprv/fix` 跟踪 `origin/dev/eprv/fix`。
+所有工作树的 ePass Next 开发统一使用 `dev/eprv`，保持包含 `eprv` 的最新提交。提交和推送前运行 `git status -sb` 核对分支。仅在远端已有同名分支时跟踪 `origin/dev/eprv`。
 
 F1C 使用 `master`。两个平台的 Buildroot 包各自锁定提交号。不要直接推送到 `eprv` 或 `master`，由用户手动合并。
 
