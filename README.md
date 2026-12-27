@@ -178,6 +178,21 @@ int main(int argc, char **argv) {
 
 ## 管理器状态机
 
+主界面暂时无法接收连接或请求时，USB 服务立即结束本次尝试，菜单启动请求按原有间隔重试。
+已发出的请求最多等待 2 秒应答。FIDO 确认通信失败时仍拒绝本次请求。
+
+以下测试运行真实管理循环，使用临时目录中的 Unix 套接字模拟主界面，验证监听队列满时
+`status` 仍能应答、恢复后可以重开菜单，以及发送缓冲区满、对端关闭和应答超时的处理。
+
+```sh
+(
+    test_bin=$(mktemp) || exit
+    trap 'unlink "$test_bin"' EXIT
+    cc -D_GNU_SOURCE -std=c11 -Wall -Wextra -Werror -Isrc \
+        tests/test_ui_ipc.c src/aio_log.c -o "$test_bin" && "$test_bin"
+)
+```
+
 运行主机端状态机回归测试：
 
 ```sh
