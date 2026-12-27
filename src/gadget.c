@@ -112,6 +112,8 @@ static void remove_known_residue(void) {
     remove_function("ffs.mtp", "/dev/ffs-mtp");
     remove_function("ffs.epass", "/dev/ffs-epass");
     remove_function("ffs.fido", "/dev/ffs-fido");
+    remove_function("ffs.ble", "/dev/ffs-ble");
+    remove_function("ffs.plugin", "/dev/ffs-plugin");
     remove_function("acm.usb0", NULL);
     remove_function("rndis.usb0", NULL);
 }
@@ -204,6 +206,13 @@ int gadget_prepare(const gadget_func_cfg_t *c) {
 
     snprintf(v, sizeof(v), "0x%04X", c->id_product);
     wfile(GROOT "/idProduct", v);
+    /* 内置模式按接口匹配，清除插件可能留下的设备类。 */
+    if (!wfile(GROOT "/bDeviceClass", "0") ||
+        !wfile(GROOT "/bDeviceSubClass", "0") ||
+        !wfile(GROOT "/bDeviceProtocol", "0")) {
+        log_error("gadget: cannot set device class");
+        return -1;
+    }
     snprintf(v, sizeof(v), "0x%04X", s_bcd_device++);
     wfile(GROOT "/bcdDevice", v);
     wfile(GROOT "/strings/0x409/product", c->product ? c->product : "Electric Pass");
