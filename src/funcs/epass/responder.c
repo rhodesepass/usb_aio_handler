@@ -126,7 +126,9 @@ static bool open_ep(int* out_fd, const char* mount, const char* name, int flags)
     if (snprintf(path, sizeof(path), "%s/%s", mount, name) >= (int)sizeof(path)) {
         return false;
     }
-    fd = open(path, flags);
+    /* A command (or its background children) must not retain FunctionFS
+     * across exec and keep the old mount busy after a mode switch. */
+    fd = open(path, flags | O_CLOEXEC);
     if (fd < 0) {
         perror(path);
         return false;
@@ -151,7 +153,8 @@ static void close_eps(responder_runtime_t* rt) {
 }
 
 static bool is_ep_shutdown_errno(int err) {
-    return err == ESHUTDOWN || err == ENODEV || err == EPIPE || err == ECONNRESET;
+    return err == ESHUTDOWN || err == ENODEV || err == EPIPE || err == ECONNRESET ||
+           err == EAGAIN;
 }
 
 static bool process_ep0_events(responder_runtime_t* rt, bool* enabled);
@@ -1078,11 +1081,13 @@ static bool handle_command_exec(responder_runtime_t* rt, const usb_responder_fra
     opt.max_stdout = req.max_stdout ? req.max_stdout : rt->cfg.max_stdout;
     opt.max_stderr = req.max_stderr ? req.max_stderr : rt->cfg.max_stderr;
 
-    if (!usb_responder_exec_shell(req.command, &opt, &shell)) {
-        usb_responder_protocol_command_request_free(&req);
-        return send_error(rt, in->header.request_id, "shell exec failed");
-    }
+    bool executed = usb_responder_exec_shell(req.command, &opt, &shell);
     usb_responder_protocol_command_request_free(&req);
+    if (rt->cfg.stop && *rt->cfg.stop) {
+        usb_responder_shell_exec_result_free(&shell);
+        return false;
+    }
+    if (!executed) return send_error(rt, in->header.request_id, "shell exec failed");
 
     result.exit_code = shell.exit_code;
     result.timed_out = shell.timed_out;
@@ -1270,8 +1275,13 @@ static bool handle_io_loop(responder_runtime_t* rt) {
                 return false;
             }
             if (enabled && rt->ep_in_fd < 0) {
-                if (!open_ep(&rt->ep_in_fd, rt->cfg.ffs_mount, "ep1", O_RDWR) ||
-                    !open_ep(&rt->ep_out_fd, rt->cfg.ffs_mount, "ep2", O_RDWR)) {
+                /* Unbinding aborts queued transfers but a later blocking
+                 * read/write waits for the next ENABLE. The manager cannot
+                 * rebind until this thread exits. O_NONBLOCK makes that
+                 * disabled-endpoint case return EAGAIN; FunctionFS still
+                 * waits synchronously for queued transfers to complete. */
+                if (!open_ep(&rt->ep_in_fd, rt->cfg.ffs_mount, "ep1", O_RDWR | O_NONBLOCK) ||
+                    !open_ep(&rt->ep_out_fd, rt->cfg.ffs_mount, "ep2", O_RDWR | O_NONBLOCK)) {
                     close_eps(rt);
                     enabled = false;
                 }
