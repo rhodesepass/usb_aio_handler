@@ -19,7 +19,7 @@ FIDO 模式下，主机挂起 HID 时也可能停止发送 USB 帧。收到 `SUS
 服务通过 UIX 的 `UIX_USB_SELECT_PLUGINS`（位 19）声明插件支持。连接电脑后，主界面按应用类型
 以前台或后台方式执行清单指定的入口，固定传入 `--usb`。插件不修改常规模式首选项。
 
-以 [蓝牙适配器清单](apps/usb_ble/appconfig.json) 为例，应用类型使用 `bg`，前台应用使用 `fg`。
+以[蓝牙适配器清单](https://github.com/rhodesepass/epass-applications/blob/eprv/applications/usb_ble/appconfig.json)为例，应用类型使用 `bg`，前台应用使用 `fg`。
 每个应用使用不同的 UUID 和模式 ID。模式 ID 符合 `[a-z][a-z0-9_-]{0,30}`，保留
 `greeter`、`epass`、`mtp`、`fido`、`charge`、`none`。当前协议要求
 `exclusive=true`、`requires_host=true`、`remember=false`。
@@ -48,10 +48,13 @@ FIDO 模式下，主机挂起 HID 时也可能停止发送 USB 帧。收到 `SUS
 
 ### 后台插件入口示例
 
-将 [usb_plugin.c](src/usb_plugin.c) 和 [usb_plugin.h](src/usb_plugin.h) 加入应用，
-编译时包含 [ctl_sock.h](src/ctl_sock.h) 的目录并定义 `_GNU_SOURCE`。下例中的
+通用客户端由 [epass-applications](https://github.com/rhodesepass/epass-applications) 的 `eprv` 分支维护。
+在应用合集中链接 [epass_usb_plugin](https://github.com/rhodesepass/epass-applications/blob/eprv/applications/common/usb_plugin/CMakeLists.txt) 并引用
+[usb_plugin.h](https://github.com/rhodesepass/epass-applications/blob/eprv/applications/common/usb_plugin/usb_plugin.h)。
+使用配套的 D1s SDK 时，改用 `#include <epass/usb_plugin.h>` 和 `-lepass_usb_plugin`。
+应用通过控制套接字与服务交接，无需链接服务端代码。下例中的
 `start_gadget`、`step_gadget`、`stop_gadget` 由应用实现。每次处理一次有超时的 USB 事件，
-或将 `plugin.ctl_fd` 一起加入 `poll` 等待。完整例子见 [ble_main.c](src/funcs/ble/ble_main.c)。
+或将 `plugin.ctl_fd` 一起加入 `poll` 等待。完整例子见 [ble_main.c](https://github.com/rhodesepass/epass-applications/blob/eprv/applications/usb_ble/src/ble_main.c)。
 
 ```c
 #include "usb_plugin.h"
@@ -71,59 +74,18 @@ int main(int argc, char **argv) {
 }
 ```
 
-运行插件进程回归。测试在临时目录使用真实的控制套接字和独占锁，模拟端点启停，
-覆盖重复启动、停止请求、进程异常退出、服务断开和恢复。
-
-```sh
-(
-    test_bin=$(mktemp) || exit
-    trap 'unlink "$test_bin"' EXIT
-    cc -D_GNU_SOURCE -std=c11 -Wall -Wextra -Werror -Isrc \
-        tests/test_usb_plugin.c src/aio_log.c -o "$test_bin" && "$test_bin"
-)
-```
-
 ## 蓝牙适配器
 
-先更新支持 SPI op 10 的 C3 固件，再安装提供 `/dev/epass-bmc-hci` 的 D1s 内核、
-配套主界面和本服务，最后安装 `usb_ble` 应用。CMake 的 `usb_ble` 目标单独构建后台程序，
-默认安装只包含服务和控制工具。制包时将构建目录的 `usb_ble` 可执行文件与
-`apps/usb_ble/appconfig.json` 放在同一个 `usb_ble/` 目录。用数据线连接 Linux 电脑，
-关闭通行证的飞行模式，断开手机蓝牙和
-蓝牙键鼠，等固件升级完成。在通行证上选择「设置 → 连接与设备 → USB 模式 → 蓝牙适配器」。
-仅在主机已连接且设备节点可用时显示该项。此选择只对本次连接生效。
-接管期间手机蓝牙管理、擦身通信和本地 BLE 输入暂停，USB 管理连接也会断开。
-退出时选择其他 USB 模式或拔线。下次连接仍按原首选项启动。
+本仓库构建 `usb_aio_handler` 和 `usbaioctl`。D1s 的 `usb_ble` 目标、应用清单和主机回归测试
+均在[蓝牙适配器应用](https://github.com/rhodesepass/epass-applications/blob/eprv/applications/usb_ble/README.md)中。
+部署时先更新支持 SPI op 10 的 C3 固件，再安装提供 `/dev/epass-bmc-hci` 的 D1s 内核、
+配套主界面和本服务，最后[安装插件](https://github.com/rhodesepass/next-doc/blob/feature/usb-plugins/usb-plugins.md#安装和移除)。
 
-在电脑上用 `lsusb -t` 检查 `btusb`，再用 `bluetoothctl` 的 `list` 和
-`select <地址>` 选中新出现的控制器，依次执行 `power on`、`scan le` 和 `scan off`。
-还需用已知外设检查 GATT 读写、断开与重连。用通行证本地终端调试时，可执行
-`usbaioctl menu`、`usbaioctl status` 和 `usbaioctl resume`。
-`func=ble` 和 `plugin=1` 表示插件持有 USB，主机配置和控制器初始化可能仍在进行中。
-
-- 设备与接口类均为 `e0/01/01`，开发用 USB ID 为 `1d6b:0207`。按
-  [Bluetooth USB HCI 传输规范](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-61/out/en/host-controller-interface/usb-transport-layer.html)
-  将命令、事件、ACL 映射到 EP0、中断 IN 和双向 Bulk 端点。只提供 BLE 数据接口，无 SCO 或经典蓝牙。
-- 收到 FunctionFS `ENABLE` 后独占打开设备节点，D1s 仅转换 USB 和 H4 帧。
-  插件默认使用标准 BLE。兼容性试验可从通行证本地终端进入已安装的应用目录，
-  执行 `EPASS_HCI_COMPAT=1 ./usb_ble --usb`。插件在首次收发前请求 C3 开启兼容应答。
-  开关仅对本次进程生效。Windows 兼容性仍待实测。
-- 主机 10 秒内未配置、控制器拒绝接管、报文异常或传输持续受阻时退出。
-  释放时先解绑 UDC，再回收线程、关闭控制器。启动失败会在重新枚举后的 USB 菜单中提示。
-  `DISABLE` 和 `UNBIND` 立即结束会话。单纯挂起或停帧时按 FIDO 的外电策略确认拔线，
-  保留期间持续读取 HCI 节点以续租。
-
-在 Linux 主机运行以下回归。测试用本地套接字模拟端点和 HCI 设备，覆盖全速和高速描述符、
-命令、事件、ACL 分片、反压、兼容开关、异常和重入。测试主动注入错误，最后一行应显示 `PASS`。
-
-```sh
-(
-    test_bin=$(mktemp) || exit
-    trap 'unlink "$test_bin"' EXIT
-    cc -D_GNU_SOURCE -std=c11 -Wall -Wextra -Werror -Isrc -pthread \
-        tests/test_ble.c src/aio_log.c src/aio_util.c -o "$test_bin" && "$test_bin"
-)
-```
+通行证上选择「设置 → 连接与设备 → USB 模式 → 蓝牙适配器」后，可在本地终端执行
+`usbaioctl status`。`func=ble` 和 `plugin=1` 表示插件持有 USB，主机配置和控制器初始化可能仍在进行中。
+服务保留模式 `ble` 的启动失败提示位和 `ffs.ble`、`/dev/ffs-ble` 残留清理。
+用 `usbaioctl menu` 切换模式，或执行 `usbaioctl resume` 请求退出插件。
+服务交接与恢复见[管理器状态机](#管理器状态机)，实机检查见[蓝牙适配器联调](https://github.com/rhodesepass/next-doc/blob/feature/usb-plugins/testing.md#蓝牙适配器联调)。
 
 ## 管理 APP 模式
 

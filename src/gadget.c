@@ -206,10 +206,10 @@ int gadget_prepare(const gadget_func_cfg_t *c) {
 
     snprintf(v, sizeof(v), "0x%04X", c->id_product);
     wfile(GROOT "/idProduct", v);
-    /* g1 在模式间复用，切出蓝牙后必须恢复按接口匹配。 */
-    if (!wfile(GROOT "/bDeviceClass", c->bluetooth ? "0xe0" : "0") ||
-        !wfile(GROOT "/bDeviceSubClass", c->bluetooth ? "1" : "0") ||
-        !wfile(GROOT "/bDeviceProtocol", c->bluetooth ? "1" : "0")) {
+    /* 内置模式按接口匹配，清除插件可能留下的设备类。 */
+    if (!wfile(GROOT "/bDeviceClass", "0") ||
+        !wfile(GROOT "/bDeviceSubClass", "0") ||
+        !wfile(GROOT "/bDeviceProtocol", "0")) {
         log_error("gadget: cannot set device class");
         return -1;
     }

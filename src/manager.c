@@ -1,7 +1,6 @@
 #include "manager.h"
 #include "aio_log.h"
 #include "ctl_sock.h"
-#include "usb_plugin.h"
 #include "gadget.h"
 #include "ui_ipc.h"
 #include "usb_func.h"

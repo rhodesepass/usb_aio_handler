@@ -64,16 +64,4 @@ target_link_libraries(usb_aio_handler pthread mtp_core fido_core)
 
 add_executable(usbaioctl tools/usbaioctl.c)
 
-# 可单独制包的后台应用，固件只安装服务和控制工具。
-add_executable(usb_ble
-    src/funcs/ble/ble_main.c
-    src/funcs/ble/ble_module.c
-    src/usb_plugin.c
-    src/gadget.c
-    src/aio_util.c
-    src/aio_log.c
-)
-target_include_directories(usb_ble PRIVATE src)
-target_link_libraries(usb_ble PRIVATE pthread)
-
 install(TARGETS usb_aio_handler usbaioctl RUNTIME DESTINATION sbin)
