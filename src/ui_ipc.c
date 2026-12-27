@@ -2,14 +2,17 @@
 #include "aio_log.h"
 
 #include <errno.h>
+#include <poll.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
+#ifndef DRM_IPC_SOCKET_PATH
 #define DRM_IPC_SOCKET_PATH "/tmp/epass_drm_app.sock"
+#endif
+#define UIX_REPLY_TIMEOUT_MS 2000
 
 /* 与 drm_app_neo ipc_common.h 的枚举值/结构布局逐字节一致 */
 enum {
@@ -50,7 +53,9 @@ typedef struct {
 } uix_resp_t;
 
 int ui_ipc_connect(ui_ipc_client_t *c) {
-    c->fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    /* 主界面暂停接收时，满的监听队列会使阻塞 connect 等待到下一次
+     * accept。管理器还要响应 status 和处理拔线，不能在此等主界面。 */
+    c->fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (c->fd < 0) return -1;
     struct sockaddr_un addr = { .sun_family = AF_UNIX };
     strncpy(addr.sun_path, DRM_IPC_SOCKET_PATH, sizeof(addr.sun_path) - 1);
@@ -60,9 +65,6 @@ int ui_ipc_connect(ui_ipc_client_t *c) {
         c->fd = -1;
         return -1;
     }
-    /* drm 的 handler 都是即时返回，2 秒收不到就当它挂了 */
-    struct timeval tv = { .tv_sec = 2 };
-    setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     return 0;
 }
 
@@ -74,8 +76,16 @@ void ui_ipc_disconnect(ui_ipc_client_t *c) {
 static int transact(ui_ipc_client_t *c, const uix_req_t *req, size_t req_len,
                     uix_resp_t *resp, size_t resp_len_expect) {
     if (c->fd < 0) return -1;
-    if (send(c->fd, req, req_len, 0) != (ssize_t)req_len) {
+    if (send(c->fd, req, req_len, MSG_NOSIGNAL) != (ssize_t)req_len) {
         log_debug("ui_ipc: send: %s", strerror(errno));
+        return -1;
+    }
+    /* 连接和发送都不等待。已入队的请求仍给主界面原有的应答时间。 */
+    struct pollfd pfd = { .fd = c->fd, .events = POLLIN };
+    int ready = poll(&pfd, 1, UIX_REPLY_TIMEOUT_MS);
+    if (ready <= 0) {
+        if (!ready) errno = ETIMEDOUT;
+        log_debug("ui_ipc: poll: %s", strerror(errno));
         return -1;
     }
     memset(resp, 0, sizeof(*resp));

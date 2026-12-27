@@ -28,6 +28,9 @@ enum {
 #define UIX_USB_CURRENT_SHIFT     8
 #define UIX_USB_SELECT_MANUAL     (1u << 16)
 #define UIX_USB_SELECT_CONNECTED  (1u << 17)
+#define UIX_USB_SELECT_BLE_FAILED (1u << 18)
+#define UIX_USB_SELECT_PLUGINS    (1u << 19)
+#define UIX_USB_SELECT_PLUGIN_FAILED (1u << 20)
 
 typedef struct {
     int fd; // <0 = 未连接
