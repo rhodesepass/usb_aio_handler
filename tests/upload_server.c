@@ -8,10 +8,20 @@ static responder_runtime_t rt;
  * otherwise too short to reproduce reliably from the Python process. */
 int __real_renameat2(int, const char *, int, const char *, unsigned);
 int __wrap_renameat2(int dir, const char *from, int out, const char *to, unsigned flags) {
-    assert(flags == RENAME_NOREPLACE);
+    assert(flags == RENAME_NOREPLACE || flags == RENAME_EXCHANGE);
+    const bool publishing = !strncmp(from, ".epass-usb-", 11);
+    const bool reserving = !strncmp(to, ".epass-saved-", 13);
+    if (!faccessat(dir, "watch-name", F_OK, 0))
+        assert(publishing && flags == RENAME_EXCHANGE && !faccessat(dir, "target", F_OK, 0));
+    if ((publishing && !faccessat(dir, "move-publish", F_OK, 0)) ||
+        (reserving && !faccessat(dir, "move-reserve", F_OK, 0))) {
+        if (publishing) assert(!unlinkat(dir, "move-publish", 0));
+        assert(!renameat(dir, "../folder", dir, "../moved"));
+        assert(!mkdirat(dir, "../folder", 0700));
+    }
     if (!strcmp(from, "target") && !faccessat(dir, "race-before", F_OK, 0))
         assert(!renameat(dir, "race-before", dir, from));
-    if (!strncmp(from, ".epass-usb-", 11)) {
+    if (publishing) {
         if (!faccessat(dir, "race-during", F_OK, 0))
             assert(!renameat(dir, "race-during", dir, to));
         if (!faccessat(dir, "fail-publish", F_OK, 0)) {
@@ -19,7 +29,10 @@ int __wrap_renameat2(int dir, const char *from, int out, const char *to, unsigne
             return -1;
         }
     }
-    return __real_renameat2(dir, from, out, to, flags);
+    int rc = __real_renameat2(dir, from, out, to, flags);
+    if (!rc && publishing && !faccessat(dir, "replace-after", F_OK, 0))
+        assert(!renameat(dir, "replace-after", dir, to));
+    return rc;
 }
 
 int main(int argc, char **argv) {

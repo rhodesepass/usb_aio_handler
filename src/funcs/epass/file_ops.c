@@ -279,11 +279,15 @@ static const char *leaf_name(const char *path) {
     return strrchr(path, '/') + 1;
 }
 
-static bool owns_upload(const usb_responder_upload_session_t *s, int fd) {
+static bool upload_file_at(int dir, const char *name, int fd) {
     struct stat file, current;
     return fd >= 0 && !fstat(fd, &file) &&
-           !fstatat(s->dir_fd, leaf_name(s->temp_path), &current, AT_SYMLINK_NOFOLLOW) &&
+           !fstatat(dir, name, &current, AT_SYMLINK_NOFOLLOW) &&
            S_ISREG(current.st_mode) && same_inode(&file, &current);
+}
+
+static bool owns_upload(const usb_responder_upload_session_t *s, int fd) {
+    return upload_file_at(s->dir_fd, leaf_name(s->temp_path), fd);
 }
 
 static void release_upload(usb_responder_upload_session_t *s) {
@@ -696,20 +700,65 @@ static bool upload_recovery(const char *saved) {
     return false;
 }
 
+static bool upload_parent_matches(usb_responder_upload_session_t *s) {
+    struct stat parent;
+    return upload_parent(s->final_path, &parent) && parent.st_dev == s->parent_dev &&
+           parent.st_ino == s->parent_ino;
+}
+
+static bool published_at_request(usb_responder_upload_session_t *s, int guard) {
+    /* The directory fd follows an external rename. Resolve the requested
+     * name again, including the leaf, before discarding the original. */
+    return upload_parent_matches(s) && upload_file_at(AT_FDCWD, s->final_path, guard);
+}
+
+/* A sequential overwrite was a single, continuously visible rename. Exchange
+ * keeps that property and retains the previous file until the path checks pass. */
+static bool exchange_upload(usb_responder_upload_session_t *s, int guard,
+                            const struct stat *before) {
+    const int dir = s->dir_fd;
+    const char *target = leaf_name(s->final_path);
+    const char *stage = leaf_name(s->temp_path);
+    if (S_ISDIR(before->st_mode)) {
+        errno = EISDIR;
+        set_file_error("finish upload", s->final_path);
+        return false;
+    }
+    if (renameat2(dir, stage, dir, target, RENAME_EXCHANGE)) {
+        set_file_error("exchange upload", s->final_path);
+        return false;
+    }
+    struct stat prior;
+    if (fstatat(dir, stage, &prior, AT_SYMLINK_NOFOLLOW) || !same_inode(before, &prior))
+        return upload_recovery(stage);
+    if (!published_at_request(s, guard)) {
+        if (!upload_file_at(dir, target, guard) ||
+            renameat2(dir, stage, dir, target, RENAME_EXCHANGE) || !owns_upload(s, guard))
+            return upload_recovery(stage);
+        usb_responder_set_last_error("upload target changed");
+        return false;
+    }
+    if (unlinkat(dir, stage, 0)) return upload_recovery(stage);
+    if (!published_at_request(s, guard)) return upload_recovery("check upload location");
+    return true;
+}
+
 static bool publish_upload(usb_responder_upload_session_t *s, int guard) {
     const int dir = s->dir_fd;
     const char *target = leaf_name(s->final_path);
     const char *stage = leaf_name(s->temp_path);
-    struct stat parent;
-    if (!upload_parent(s->final_path, &parent) || parent.st_dev != s->parent_dev ||
-        parent.st_ino != s->parent_ino || !owns_upload(s, guard)) {
+    if (!upload_parent_matches(s) || !owns_upload(s, guard)) {
         usb_responder_set_last_error("upload target changed");
         return false;
     }
     if (!s->token) {
-        if (!renameat(dir, stage, dir, target)) return true;
-        set_file_error("finish upload", s->final_path);
-        return false;
+        struct stat before;
+        if (!fstatat(dir, target, &before, AT_SYMLINK_NOFOLLOW))
+            return exchange_upload(s, guard, &before);
+        if (errno != ENOENT) {
+            set_file_error("stat upload target", s->final_path);
+            return false;
+        }
     }
 
     /* Linux has no rename-if-inode operation. Claim the actual entry,
@@ -735,10 +784,19 @@ static bool publish_upload(usb_responder_upload_session_t *s, int guard) {
         }
     }
     int error = 0;
-    if ((replacing && !original_unchanged(s, saved, true)) || !owns_upload(s, guard))
+    if ((replacing && !original_unchanged(s, saved, true)) ||
+        !upload_parent_matches(s) || !owns_upload(s, guard))
         error = ESTALE;
     else if (renameat2(dir, stage, dir, target, RENAME_NOREPLACE))
         error = errno;
+    else if (!published_at_request(s, guard)) {
+        /* Retract only our publication into the still vacant staging slot.
+         * Leave conflicting entries intact for manual reconciliation. */
+        if (!upload_file_at(dir, target, guard) ||
+            renameat2(dir, target, dir, stage, RENAME_NOREPLACE) || !owns_upload(s, guard))
+            return upload_recovery(replacing ? saved : "check upload location");
+        error = ESTALE;
+    }
     if (error) {
         if (replacing && renameat2(dir, saved, dir, target, RENAME_NOREPLACE))
             return upload_recovery(saved);
@@ -753,6 +811,8 @@ static bool publish_upload(usb_responder_upload_session_t *s, int guard) {
     /* A writer with the old file open may have changed it during publication. */
     if (replacing && (!original_unchanged(s, saved, true) || unlinkat(dir, saved, 0)))
         return upload_recovery(saved);
+    if (replacing && !published_at_request(s, guard))
+        return upload_recovery("check upload location");
     return true;
 }
 

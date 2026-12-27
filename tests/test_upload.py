@@ -156,6 +156,69 @@ class UploadTest(unittest.TestCase):
         self.assertFalse(list(old.iterdir()))
         self.assertFalse(list(folder.iterdir()))
 
+    def upload_in_folder(self, legacy):
+        args = p.encode_kv([("path", str(self.root / "folder" / "target"))])
+        if legacy:
+            key = struct.pack("<I", 7)
+            self.c.request(p.MSG_FILE_PUT_BEGIN, args, 7)
+            self.c.request(p.MSG_FILE_PUT_CHUNK, key + b"NEW")
+            self.c.request(p.MSG_FILE_PUT_END, key)
+        else:
+            key = self.begin(args=args)
+            self.chunk(key, 0, b"NEW")
+            self.end(key, b"NEW")
+
+    def test_recheck_parent_at_publication(self):
+        folder = self.root / "folder"
+        moved = self.root / "moved"
+        for legacy in (True, False):
+            for exists, point in ((False, "publish"), (True, "reserve"), (True, "publish")):
+                if legacy and point == "reserve":
+                    continue  # A sequential overwrite exchanges both names in one operation.
+                with self.subTest(legacy=legacy, exists=exists, point=point):
+                    folder.mkdir()
+                    if exists:
+                        (folder / "target").write_bytes(b"OLD")
+                    (folder / ("move-" + point)).touch()
+                    with self.assertRaisesRegex(RuntimeError, "upload target changed"):
+                        self.upload_in_folder(legacy)
+                    self.assertFalse(list(folder.iterdir()))
+                    self.assertFalse(list(moved.glob(".epass-*")))
+                    self.upload_in_folder(legacy)
+                    self.assertEqual((folder / "target").read_bytes(), b"NEW")
+                    if exists:
+                        self.assertEqual((moved / "target").read_bytes(), b"OLD")
+                        (moved / "target").unlink()
+                    if point == "reserve":
+                        (moved / "move-reserve").unlink()
+                    moved.rmdir()
+                    (folder / "target").unlink()
+                    folder.rmdir()
+
+    def test_concurrent_replacement_after_publish(self):
+        folder = self.root / "folder"
+        folder.mkdir()
+        for legacy in (True, False):
+            with self.subTest(legacy=legacy):
+                (folder / "target").write_bytes(b"OLD")
+                (folder / "replace-after").write_bytes(b"OTHER")
+                with self.assertRaisesRegex(RuntimeError, "upload recovery required") as error:
+                    self.upload_in_folder(legacy)
+                self.assertEqual((folder / "target").read_bytes(), b"OTHER")
+                saved, = folder.glob(".epass-usb-*" if legacy else ".epass-saved-*")
+                self.assertIn(saved.name, str(error.exception))
+                self.assertEqual(saved.read_bytes(), b"OLD")
+                saved.unlink()
+
+    def test_sequential_overwrite_keeps_name_visible(self):
+        folder = self.root / "folder"
+        folder.mkdir()
+        (folder / "target").write_bytes(b"OLD")
+        (folder / "watch-name").touch()
+        self.upload_in_folder(True)
+        self.assertEqual((folder / "target").read_bytes(), b"NEW")
+        self.assertFalse(list(folder.glob(".epass-*")))
+
     def test_actual_entry_moved_under_contention(self):
         key = self.begin()
         (self.root / "race-before").write_bytes(b"OTHER")
